@@ -11,6 +11,8 @@ dependencies = [
     "jax",
     "flax",
     "optax",
+    "orbax-checkpoint",
+    "huggingface-hub",
     "tokenizers",
     "pyyaml",
     "numpy",
