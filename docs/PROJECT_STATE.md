@@ -7,7 +7,7 @@
 - **Утверждённая спецификация:** [2026-12-28-lumen-4b-multimodal-design.md](superpowers/specs/2026-12-28-lumen-4b-multimodal-design.md)
 - **Детальный план текущего этапа (M1):** [2026-12-29-m1-lumen-core-architecture.md](superpowers/plans/2026-12-29-m1-lumen-core-architecture.md)
 - **Детальный план этапа M2 (завершён):** [2026-12-29-m2-data-storage-kaggle-tpu.md](superpowers/plans/2026-12-29-m2-data-storage-kaggle-tpu.md)
-- **Детальный план этапа M3 (утверждён):** [2026-12-29-m3-hf-export-and-eval.md](superpowers/plans/2026-12-29-m3-hf-export-and-eval.md)
+- **Детальный план этапа M3 (завершён):** [2026-12-29-m3-hf-export-and-eval.md](superpowers/plans/2026-12-29-m3-hf-export-and-eval.md)
 
 ---
 
@@ -28,7 +28,7 @@
 |---|---|---|---|---|
 | **M1** | `done` | Фундамент репозитория, `LumenConfig` + конфиги Rung 0–3 и бейзлайнов, 64K BPE, `NativeVisionStem`, 1D/2D `MRoPE`, `GQAAttention`, `GatedDeltaNet`, `ModalityAwareMoE`, `MTPHead`, `LumenModel`, `Muon+AdamW+μP`, `WSD`, локальный `train_step` (`src/lumen/`, `configs/`, `tests/`). | Реальные стриминговые датасеты, `StorageBackend`, Kaggle runner, Pallas TPU ядра, HF PyTorch экспорт, Stage 3/4. | **PASS** (`2718e65..2b7d4cb`): `uv run --no-sync pytest -v` **44/44** green, `ruff` 0 ошибок, `pyright` 0 ошибок; точный 0-diff паритет параметров; паритет chunked vs recurrent DeltaNet `< 1e-4` (вкл. градиенты и `doc_ids`); все 5 Review Focus пройдены; фикс инвертированного Muon aspect-ratio scaling для Flax `(d_in, d_out)` (`2b7d4cb`). |
 | **M2** | `done` | Стриминг пермиссивных данных, `StorageBackend` (HF Hub + Kaggle Datasets + GCS-адаптер), детерминированный Orbax-чекпоинтинг с ротацией, SPMD-шардинг, Kaggle TPU v5e-8 раннер (мягкий лимит 11ч15м) и оптимизированные Pallas TPU ядра. | Полные Rung 0 абляции, HF PyTorch экспорт, RLVR. | **PASS** (`583030b..c1ff0a8`): **75 тестов** (`73/73` полный прогон + `14/14` после аудиторских фиксов `c1ff0a8`), `ruff check --no-cache` 0 ошибок, `pyright` 0 ошибок; cold-restore & 4-device FSDP+EP parity `< 1e-5`; Pallas SplashAttention & exact MXU 2×2 deltaNet parity `< 1e-3` (до `~1e-6` FP32). |
-| **M3** | `in_progress` | Конвертер `JAX Orbax → SafeTensors + HF PyTorch modeling_lumen.py` (`trust_remote_code`) и eval-обёртки (`lm-evaluation-harness`, `VLMEvalKit`, `LiveCodeBench`, `BFCL`, `Design2Code`, `RULER`). | Кастомные vLLM/SGLang раннеры, обучение моделей. | Численный паритет логитов JAX vs PyTorch (`max \|Δlogits\| < 1e-3` FP32, `< 1e-2` BF16) на текстовых и мультимодальных входах; end-to-end smoke-прогон всех eval-обёрток. |
+| **M3** | `done` | Конвертер `JAX Orbax → SafeTensors + HF PyTorch modeling_lumen.py` (`trust_remote_code`) и eval-обёртки (`lm-evaluation-harness`, `VLMEvalKit`, `LiveCodeBench`, `BFCL`, `Design2Code`, `RULER`). | Кастомные vLLM/SGLang раннеры, обучение моделей. | **PASS** (`c4e28c2..0a7dc8e`): **104/104 тестов** (`07:46`), `ruff check --no-cache` 0 ошибок, `pyright` 0 ошибок; FP32 `< 1e-3`, BF16 `< 1e-2` (до `0.0` с float32 `silu`/`gelu`), `LumenCache` `< 1e-4`; автономный `trust_remote_code=True`; все 6 eval-обёрток проходят `--smoke`. |
 | **M4** | `pending` | Научная валидация на Kaggle TPU v5e-8: все 5 Rung 0 Ablation Gates (с Kill Rule) → Rung 1 (525M, Stage 1+2) → усечённый Rung 2 (1.26B, WSD Decay-ветка) + пакет заявки на грант Google TRC. | Обучение 4B флагмана, Stage 4 RLVR. | Воспроизводимые отчёты FLOP-matched BPB по всем 5 гейтам; зафиксированная финальная архитектура после Kill Rule; кривая scaling laws `145M → 525M → 1.26B`. |
 | **M5** | `pending` | Полный стек Stage 3 (on-policy/offline logit-дистилляция от пермиссивных учителей) и Stage 4 (SFT + Verifiable RLVR GRPO: песочницы кода/математики/tool-calling + headless-рендеринг UI/SVG), обкатка end-to-end на Rung 0/1. | Масштабирование на 4B. | Детерминированные юнит-тесты всех верификаторов и песочниц; доказанный рост reward и целевых метрик на Rung 0/1 чекпоинте. |
 | **M6** | `pending` | Флагман `LUMEN-4B` (Rung 3, 2T–5T токенов на TRC/внешних мощностях), полные бенчмарки против Qwen3-4B / Gemma-3-4B / Phi-4-mini / Qwen2.5-VL-3B, кастомные vLLM/SGLang раннеры и открытый релиз. | — | Публикация весов, кода и отчёта с воспроизводимыми таблицами бенчмарков и верифицированным serving в vLLM/SGLang. |
@@ -56,9 +56,19 @@
 
 ---
 
+## Заметки к M4/M5 (из аудита M3)
+
+- **Внешний `lm_eval --model hf` под `transformers 5.x` (`modeling_lumen.py`):** унаследовать `GenerationMixin` и реализовать `prepare_inputs_for_generation` перед запуском генеративных задач (`gsm8k`, `humaneval`) через внешний CLI.
+- **FP32 `router_bias` при BF16-загрузке (`modeling_lumen.py`, `verify.py`):** удерживать `router_bias` в `float32` при `from_pretrained(..., dtype=torch.bfloat16)` и явно кастовать PyTorch `F.silu`/`F.gelu` в `float32` для кросс-бэкенд (CUDA/MPS/XPU) паритета.
+- **Совместимость `LumenHFConfig` с `transformers 4.x`:** пробрасывать `tie_word_embeddings` в `super().__init__`.
+- **Экспорт 4B чекпоинтов (`checkpoint.py`):** добавить `restore_opt_state: bool = True`, чтобы не поднимать состояние оптимизатора в RAM при экспорте.
+- **Мелкие улучшения eval:** тысячи с запятыми в GSM8K (`lm_harness.py`), regex для смешанных `<svg/>` + `<svg>...</svg>` (`design2code_eval.py`), и контейнер/OS-песочница для недоверенного кода в M5 RLVR (`code_eval.py`).
+
+---
+
 ## Пауза / Передача
 
-- **Сделано:** **Milestone 1 и Milestone 2 завершены и прошли независимые аудиты** (`M1`: `2718e65..2b7d4cb`, 44/44 тестов; `M2`: `583030b..c1ff0a8`, **75 тестов**, `ruff` и `pyright` — 0 ошибок, 0 подавлений). Финальный аудит M2 поймал 2 Major + 2 Minor — все закрыты в `c1ff0a8` (локальная ротация чекпоинтов после remote-аплоада, staging загрузок `KaggleDatasetStorage`/`HFHubStorage`, обработка `NotImplementedError` на иммутабельном `delete_prefix`, сохранение удалённого `metrics.jsonl` при cold resume).
-- **Точка остановки:** чистая ветка `master` после закрытия M2.
+- **Сделано:** **Milestone 1, Milestone 2 и Milestone 3 завершены и прошли независимые аудиты** (`M1`: `2718e65..2b7d4cb`, 44 теста; `M2`: `583030b..c1ff0a8`, 75 тестов; `M3`: `c4e28c2..0a7dc8e`, **104/104 тестов**, `ruff check --no-cache` и `pyright` — 0 ошибок, 0 подавлений). Подтверждены: паритет FP32 `< 1e-3`, BF16 `< 1e-2` (до `0.0` с float32 `silu`/`gelu`), `LumenCache` `< 1e-4`, защита от `NaN` на left-padded `attention_mask` (`067beff`), автономность `trust_remote_code=True` и e2e `--smoke` по всем 6 eval-сьютам.
+- **Точка остановки:** чистая ветка `master` после закрытия M3.
 - **Открытые ошибки:** нет.
-- **Следующий шаг:** подготовить и согласовать детальный план реализации **Milestone 3** (`JAX Orbax → SafeTensors + HF PyTorch modeling_lumen.py` с проверкой паритета логитов `< 1e-3` FP32 / `< 1e-2` BF16 и eval-обёртки `lm-evaluation-harness`, `VLMEvalKit`, `LiveCodeBench`, `BFCL`, `Design2Code`, `RULER`).
+- **Следующий шаг:** подготовить и согласовать детальный план **Milestone 4** (научная валидация на Kaggle TPU v5e-8: все 5 Rung 0 Ablation Gates с Kill Rule, Rung 1 `525M`, усечённый Rung 2 `1.26B` WSD Decay и пакет заявки на грант Google TRC).
