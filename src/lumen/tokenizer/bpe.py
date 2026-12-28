@@ -1,4 +1,4 @@
-"""From-scratch byte-level BPE tokenizer built on ``tokenizers`` 1.x."""
+"""From-scratch byte-level BPE tokenizer built on ``tokenizers``."""
 
 from __future__ import annotations
 
@@ -8,10 +8,11 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-from tokenizers import AddedToken, CompiledTokenizer, Regex, Tokenizer
+from tokenizers import AddedToken, Regex, Tokenizer
 from tokenizers.decoders import ByteLevel as ByteLevelDecoder
 from tokenizers.models import BPE
-from tokenizers.pre_tokenizers import Split
+from tokenizers.pre_tokenizers import ByteLevel, Split
+from tokenizers.pre_tokenizers import Sequence as PreTokenizerSequence
 
 SPECIAL_TOKENS: tuple[str, ...] = (
     "<|bos|>",
@@ -168,9 +169,9 @@ def _train_byte_level_bpe(
 
 
 class LumenTokenizer:
-    """Thin typed wrapper around a compiled HuggingFace ``tokenizers`` byte-level BPE tokenizer."""
+    """Thin typed wrapper around a HuggingFace ``tokenizers`` byte-level BPE tokenizer."""
 
-    def __init__(self, tokenizer: CompiledTokenizer) -> None:
+    def __init__(self, tokenizer: Tokenizer) -> None:
         self._tokenizer = tokenizer
         self._bos_id = self._resolve_special_id("<|bos|>")
         self._eos_id = self._resolve_special_id("<|eos|>")
@@ -185,8 +186,8 @@ class LumenTokenizer:
 
     @classmethod
     def from_file(cls, path: Path) -> LumenTokenizer:
-        """Load and compile a serialized tokenizer from disk."""
-        return cls(Tokenizer.from_file(path).compile())
+        """Load a serialized tokenizer from disk."""
+        return cls(Tokenizer.from_file(str(path)))
 
     @property
     def vocab_size(self) -> int:
@@ -230,13 +231,18 @@ def train_bpe_tokenizer(
         )
 
     vocab, merges = _train_byte_level_bpe(texts, vocab_size=vocab_size)
-    tokenizer = Tokenizer(BPE(vocab=vocab, merges=merges, byte_level=True))
-    tokenizer.pre_tokenizer = Split(Regex(_PRETOKENIZE_PATTERN), behavior="isolated")
+    tokenizer = Tokenizer(BPE(vocab=vocab, merges=merges))
+    tokenizer.pre_tokenizer = PreTokenizerSequence(
+        [
+            Split(Regex(_PRETOKENIZE_PATTERN), behavior="isolated"),
+            ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
     tokenizer.decoder = ByteLevelDecoder()
     tokenizer.add_special_tokens([AddedToken(token, special=True) for token in SPECIAL_TOKENS])
 
     if save_path is not None:
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        tokenizer.save(save_path)
+        tokenizer.save(str(save_path))
 
-    return LumenTokenizer(tokenizer.compile())
+    return LumenTokenizer(tokenizer)
