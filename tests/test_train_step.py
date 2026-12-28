@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -17,7 +17,12 @@ from lumen.config import (
     WSDConfig,
 )
 from lumen.model.lumen import LumenModel
-from lumen.train.optimizer import build_optimizer, newton_schulz_5, partition_muon_adamw
+from lumen.train.optimizer import (
+    build_optimizer,
+    newton_schulz_5,
+    partition_muon_adamw,
+    scale_by_muon,
+)
 from lumen.train.schedule import build_wsd_schedule
 from lumen.train.step import TrainStepMetrics, make_train_step
 
@@ -127,6 +132,30 @@ def test_newton_schulz_5_orthogonalizes() -> None:
     # Non-2D input must raise ValueError
     with pytest.raises(ValueError, match="2D"):
         newton_schulz_5(jnp.ones((4, 4, 4), dtype=jnp.float32))
+
+
+def test_muon_aspect_ratio_scaling_flax_convention() -> None:
+    # Flax nnx.Linear kernels have shape (in_features, out_features).
+    # Muon scales by sqrt(max(1, d_out / d_in)) = sqrt(max(1, cols / rows)).
+    tx = scale_by_muon(learning_rate=1.0, momentum=0.95, nesterov=True, weight_decay=0.0)
+    g_tall = jax.random.normal(jax.random.key(42), (32, 8), dtype=jnp.float32)  # d_in=32, d_out=8
+    g_wide = g_tall.T  # d_in=8, d_out=32 -> sqrt(32 / 8) == 2.0
+
+    params = {"tall": jnp.zeros_like(g_tall), "wide": jnp.zeros_like(g_wide)}
+    grads = {"tall": g_tall, "wide": g_wide}
+    state = tx.init(params)
+    updates_raw, _ = tx.update(grads, state, params)
+    updates = cast(dict[str, jax.Array], updates_raw)
+    upd_tall = updates["tall"]
+    upd_wide = updates["wide"]
+
+    expected_tall = -1.0 * newton_schulz_5(g_tall)
+    expected_wide = -2.0 * newton_schulz_5(g_wide)
+
+    assert jnp.allclose(upd_tall, expected_tall, atol=1e-5)
+    assert jnp.allclose(upd_wide, expected_wide, atol=1e-5)
+    norm_ratio = jnp.linalg.norm(upd_wide) / jnp.linalg.norm(upd_tall)
+    assert jnp.isclose(norm_ratio, 2.0, atol=1e-5)
 
 
 def test_partition_muon_adamw_tied_and_untied() -> None:

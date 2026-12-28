@@ -118,7 +118,8 @@ def scale_by_muon(
             direction = ((1.0 - beta) * g_f32 + beta * m_f32) if nesterov else m_f32
             orth = newton_schulz_5(direction, eps=eps)
             rows, cols = g.shape
-            aspect_scale = (max(1.0, rows / cols)) ** 0.5
+            # Flax nnx.Linear uses (in_features, out_features), so d_out / d_in = cols / rows.
+            aspect_scale = (max(1.0, cols / rows)) ** 0.5
             step = -lr * jnp.asarray(aspect_scale, dtype=jnp.float32) * orth
             if wd > 0.0 and p is not None:
                 step = step - lr * jnp.asarray(wd, dtype=jnp.float32) * p.astype(jnp.float32)
