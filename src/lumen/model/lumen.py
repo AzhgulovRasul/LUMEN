@@ -87,6 +87,10 @@ class LumenModel(nnx.Module):
     """Full LUMEN multimodal hybrid architecture (supports hybrid_moe, dense, gqa_moe)."""
 
     def __init__(self, cfg: LumenConfig, *, rngs: nnx.Rngs) -> None:
+        if cfg.mtp.num_steps not in (1, 2):
+            raise ValueError(
+                f"LumenModel supports mtp.num_steps in (1, 2), got {cfg.mtp.num_steps}"
+            )
         self.cfg = cfg
         self.embed = nnx.Embed(
             num_embeddings=cfg.vocab_size,
@@ -118,17 +122,33 @@ class LumenModel(nnx.Module):
         router_biases: jax.Array | None = None,
         vision_embeds: jax.Array | None = None,
         doc_ids: jax.Array | None = None,
+        images: jax.Array | None = None,
+        vision_slot_indices: jax.Array | None = None,
     ) -> LumenOutput:
         if input_ids.ndim != 2:
             raise ValueError(f"Expected input_ids of shape (B, T), got {input_ids.shape}")
         b, t = input_ids.shape
         if is_vision.shape != (b, t):
             raise ValueError(f"Expected is_vision of shape ({b}, {t}), got {is_vision.shape}")
+        if images is not None and vision_embeds is not None:
+            raise ValueError("Cannot pass both images and vision_embeds simultaneously")
         if vision_embeds is not None and vision_embeds.shape != (b, t, self.cfg.d_model):
             raise ValueError(
                 f"Expected vision_embeds of shape ({b}, {t}, {self.cfg.d_model}), "
                 f"got {vision_embeds.shape}"
             )
+        if images is not None:
+            if images.ndim != 5 or images.shape[0] != b:
+                raise ValueError(
+                    f"Expected images of shape ({b}, M, H, W, C), got {images.shape}"
+                )
+            if vision_slot_indices is None:
+                raise ValueError("vision_slot_indices must be provided when images is passed")
+            if vision_slot_indices.shape != (b, t):
+                raise ValueError(
+                    f"Expected vision_slot_indices of shape ({b}, {t}), "
+                    f"got {vision_slot_indices.shape}"
+                )
         if router_biases is None and self.num_moe_layers > 0:
             router_biases = jnp.zeros(
                 (self.num_moe_layers, self.cfg.moe.num_routed_experts),
@@ -142,7 +162,19 @@ class LumenModel(nnx.Module):
                 )
 
         text_embeds = self.embed(input_ids)
-        if vision_embeds is not None:
+        if images is not None and vision_slot_indices is not None:
+            encoded_imgs = jax.vmap(self.vision_stem.encode_batch)(images)
+            flat_vis = encoded_imgs.reshape(b, -1, self.cfg.d_model)
+            safe_indices = jnp.clip(
+                vision_slot_indices.astype(jnp.int32), 0, flat_vis.shape[1] - 1
+            )
+            gathered_vis = jnp.take_along_axis(flat_vis, safe_indices[..., None], axis=1)
+            input_embeds = jnp.where(
+                is_vision.astype(jnp.bool_)[..., None],
+                gathered_vis.astype(text_embeds.dtype),
+                text_embeds,
+            )
+        elif vision_embeds is not None:
             input_embeds = jnp.where(
                 is_vision.astype(jnp.bool_)[..., None],
                 vision_embeds.astype(text_embeds.dtype),
@@ -175,6 +207,16 @@ class LumenModel(nnx.Module):
                 [input_embeds[:, 1:, :], jnp.zeros_like(input_embeds[:, :1, :])],
                 axis=1,
             )
+            if doc_ids is not None:
+                same_next_doc = jnp.concatenate(
+                    [doc_ids[:, 1:] == doc_ids[:, :-1], jnp.zeros((b, 1), dtype=jnp.bool_)],
+                    axis=1,
+                )
+                next_token_embeds = jnp.where(
+                    same_next_doc[..., None],
+                    next_token_embeds,
+                    jnp.zeros_like(next_token_embeds),
+                )
             mtp_hidden = self.mtp(h, next_token_embeds, pos_ids, doc_ids=doc_ids)
             mtp_logits: jax.Array | None = self._project_logits(mtp_hidden)
         else:
@@ -207,15 +249,25 @@ def compute_lumen_loss(
     targets: jax.Array,
     loss_mask: jax.Array,
     cfg: LumenConfig,
+    doc_ids: jax.Array | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Compute masked next-token CE, masked MTP (t+2) CE, and router z-loss."""
-    ce_loss = _masked_cross_entropy(output.logits[:, :-1, :], targets[:, 1:], loss_mask[:, 1:])
+    ce_mask = loss_mask[:, 1:].astype(jnp.float32)
+    if doc_ids is not None:
+        ce_mask = ce_mask * (doc_ids[:, 1:] == doc_ids[:, :-1]).astype(jnp.float32)
+    ce_loss = _masked_cross_entropy(output.logits[:, :-1, :], targets[:, 1:], ce_mask)
 
     if output.mtp_logits is not None:
+        mtp_mask = loss_mask[:, 2:].astype(jnp.float32)
+        if doc_ids is not None:
+            same_doc_2 = (doc_ids[:, 1:-1] == doc_ids[:, :-2]) & (
+                doc_ids[:, 2:] == doc_ids[:, :-2]
+            )
+            mtp_mask = mtp_mask * same_doc_2.astype(jnp.float32)
         mtp_loss = _masked_cross_entropy(
             output.mtp_logits[:, :-2, :],
             targets[:, 2:],
-            loss_mask[:, 2:],
+            mtp_mask,
         )
     else:
         mtp_loss = jnp.asarray(0.0, dtype=jnp.float32)

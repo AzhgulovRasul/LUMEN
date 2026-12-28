@@ -111,6 +111,10 @@ class NativeVisionStem(nnx.Module):
     """2-layer Conv2D stem (stride 16x16) + 2x2 pixel-shuffle merger + RMSNorm."""
 
     def __init__(self, cfg: LumenConfig, *, rngs: nnx.Rngs) -> None:
+        if cfg.vision.patch_size != 16:
+            raise ValueError(
+                f"NativeVisionStem requires patch_size == 16, got {cfg.vision.patch_size}"
+            )
         d = cfg.d_model
         if d % 4 != 0:
             raise ValueError(f"d_model must be divisible by 4 for NativeVisionStem, got {d}")
@@ -170,3 +174,11 @@ class NativeVisionStem(nnx.Module):
         x = x.reshape(gh * gw, m * m * d)
         x = self.merger(x)
         return self.norm(x)
+
+    def encode_batch(self, pixels: jax.Array) -> jax.Array:
+        """Encode a batch of images ``(N_img, H, W, C) -> (N_img, gh * gw, d_model)``."""
+        if pixels.ndim != 4:
+            raise ValueError(
+                f"NativeVisionStem.encode_batch expects (N_img, H, W, C) pixels, got {pixels.shape}"
+            )
+        return jax.vmap(self.__call__)(pixels)

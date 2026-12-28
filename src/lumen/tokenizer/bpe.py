@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
@@ -106,12 +107,20 @@ def _train_byte_level_bpe(
 
     merges: list[tuple[str, str]] = []
     num_merges = vocab_size - len(vocab)
+    heap: list[tuple[int, tuple[str, str]]] = [
+        (-count, pair) for pair, count in pair_counts.items() if count > 0
+    ]
+    heapq.heapify(heap)
 
     for _ in range(num_merges):
-        if not pair_counts:
-            break
-        best_pair = min(pair_counts.items(), key=lambda item: (-item[1], item[0]))[0]
-        if pair_counts[best_pair] <= 0:
+        best_pair: tuple[str, str] | None = None
+        while heap:
+            neg_count, pair = heapq.heappop(heap)
+            current_count = pair_counts.get(pair, 0)
+            if current_count > 0 and -neg_count == current_count:
+                best_pair = pair
+                break
+        if best_pair is None:
             break
 
         left, right = best_pair
@@ -121,6 +130,7 @@ def _train_byte_level_bpe(
 
         affected_words = list(pair_to_words.pop(best_pair, ()))
         pair_counts.pop(best_pair, None)
+        dirty_pairs: set[tuple[str, str]] = set()
 
         for word_idx in affected_words:
             old_word = words[word_idx]
@@ -140,12 +150,19 @@ def _train_byte_level_bpe(
                 else:
                     pair_counts[pair] = new_count
                     pair_to_words[pair].discard(word_idx)
+                    dirty_pairs.add(pair)
 
             words[word_idx] = new_word
             new_pairs = _word_pairs(new_word)
             for pair, occ in new_pairs.items():
                 pair_counts[pair] += occ * freq
                 pair_to_words[pair].add(word_idx)
+                dirty_pairs.add(pair)
+
+        for pair in dirty_pairs:
+            count = pair_counts.get(pair, 0)
+            if count > 0:
+                heapq.heappush(heap, (-count, pair))
 
     return vocab, merges
 

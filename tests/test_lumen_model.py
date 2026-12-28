@@ -186,3 +186,83 @@ def test_mtp_head_doc_isolation() -> None:
 
     assert out_a.shape == (1, 10, cfg.d_model)
     assert jnp.allclose(out_a[:, 5:, :], out_b[:, 5:, :], atol=1e-6)
+
+
+def test_mtp_doc_boundary_isolation_and_short_docs() -> None:
+    cfg = _tiny_cfg(arch_mode="hybrid_moe", mtp_steps=2)
+    model = LumenModel(cfg, rngs=nnx.Rngs(7))
+
+    # Packed docs: 1-token doc (0), 2-token doc (1), 5-token doc (2), 4-token doc (3)
+    ids = jnp.array([[10, 20, 21, 30, 31, 32, 33, 34, 40, 41, 42, 43]], dtype=jnp.int32)
+    doc_ids = jnp.array([[0, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3]], dtype=jnp.int32)
+    pos = jnp.array(
+        [[[0, 0], [0, 0], [1, 1], [0, 0], [1, 1], [2, 2], [3, 3], [4, 4], [0, 0], [1, 1], [2, 2], [3, 3]]],
+        dtype=jnp.int32,
+    )
+    is_vis = jnp.zeros_like(ids, dtype=jnp.bool_)
+
+    out_a = model(ids, pos, is_vis, doc_ids=doc_ids)
+    # Mutate doc 3's first token (index 8) -> docs 0, 1, 2 MTP logits MUST be strictly identical
+    ids_mut = ids.at[:, 8].set(99)
+    out_b = model(ids_mut, pos, is_vis, doc_ids=doc_ids)
+
+    assert out_a.mtp_logits is not None and out_b.mtp_logits is not None
+    assert jnp.allclose(out_a.logits[:, :8, :], out_b.logits[:, :8, :], atol=1e-5)
+    assert jnp.allclose(out_a.mtp_logits[:, :8, :], out_b.mtp_logits[:, :8, :], atol=1e-5)
+
+    # Reject passing both images and vision_embeds
+    vis_embeds = jnp.zeros((1, 12, cfg.d_model), dtype=jnp.float32)
+    images = jnp.zeros((1, 1, 32, 32, 3), dtype=jnp.float32)
+    slots = jnp.zeros((1, 12), dtype=jnp.int32)
+    with pytest.raises(ValueError, match="both"):
+        model(
+            ids,
+            pos,
+            is_vis,
+            vision_embeds=vis_embeds,
+            images=images,
+            vision_slot_indices=slots,
+        )
+
+    # All 1-token documents must yield finite 0.0 ce_loss and mtp_loss
+    one_tok_doc_ids = jnp.arange(12, dtype=jnp.int32)[None, :]
+    mask = jnp.ones((1, 12), dtype=jnp.float32)
+    _, metrics_one = compute_lumen_loss(out_a, ids, mask, cfg, doc_ids=one_tok_doc_ids)
+    assert jnp.isfinite(metrics_one["ce_loss"]) and float(metrics_one["ce_loss"]) == 0.0
+    assert jnp.isfinite(metrics_one["mtp_loss"]) and float(metrics_one["mtp_loss"]) == 0.0
+
+    # Verify doc_ids masking math on mixed doc lengths:
+    # doc_ids = [0, 1, 1, 2, 2, 2]
+    # t->t+1 valid pairs: (1,2), (3,4), (4,5) -> indices in [:, 1:]: [False, True, False, True, True]
+    # t->t+2 valid triples: (3,4,5) -> indices in [:, 2:]: [False, False, False, True]
+    mixed_doc = jnp.array([[0, 1, 1, 2, 2, 2]], dtype=jnp.int32)
+    mixed_ids = jnp.array([[1, 2, 3, 4, 5, 6]], dtype=jnp.int32)
+    mixed_logits = jax.random.normal(jax.random.key(30), (1, 6, cfg.vocab_size))
+    mixed_mtp = jax.random.normal(jax.random.key(31), (1, 6, cfg.vocab_size))
+    mixed_out = LumenOutput(
+        logits=mixed_logits,
+        mtp_logits=mixed_mtp,
+        expert_loads=None,
+        z_loss=jnp.asarray(0.0, dtype=jnp.float32),
+    )
+    mixed_mask = jnp.ones((1, 6), dtype=jnp.float32)
+    _, m_mixed = compute_lumen_loss(mixed_out, mixed_ids, mixed_mask, cfg, doc_ids=mixed_doc)
+
+    lp1 = jax.nn.log_softmax(mixed_logits[:, :-1, :], axis=-1)
+    nll1 = -jnp.take_along_axis(lp1, mixed_ids[:, 1:, None], axis=-1)[..., 0]
+    w1 = jnp.array([[0.0, 1.0, 0.0, 1.0, 1.0]], dtype=jnp.float32)
+    expected_ce = jnp.sum(nll1 * w1) / jnp.sum(w1)
+
+    lp2 = jax.nn.log_softmax(mixed_mtp[:, :-2, :], axis=-1)
+    nll2 = -jnp.take_along_axis(lp2, mixed_ids[:, 2:, None], axis=-1)[..., 0]
+    w2 = jnp.array([[0.0, 0.0, 0.0, 1.0]], dtype=jnp.float32)
+    expected_mtp = jnp.sum(nll2 * w2) / jnp.sum(w2)
+
+    assert jnp.allclose(m_mixed["ce_loss"], expected_ce, atol=1e-6)
+    assert jnp.allclose(m_mixed["mtp_loss"], expected_mtp, atol=1e-6)
+
+
+def test_lumen_model_rejects_unsupported_mtp_steps() -> None:
+    cfg = _tiny_cfg(arch_mode="hybrid_moe", mtp_steps=3)
+    with pytest.raises(ValueError, match="mtp"):
+        LumenModel(cfg, rngs=nnx.Rngs(0))

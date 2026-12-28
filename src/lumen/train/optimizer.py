@@ -48,20 +48,24 @@ def newton_schulz_5(g: jax.Array, eps: float = 1e-7) -> jax.Array:
 
 
 def partition_muon_adamw(params: nnx.State) -> Any:
-    """Partition parameter PyTree leaves into ``'muon'`` (2D hidden matrices) and ``'adamw'``.
+    """Partition parameter PyTree leaves into ``'muon'``, ``'adamw_decay'``, and ``'adamw_no_decay'``.
 
-    Routes any non-2D leaf or any leaf whose lowercased path contains ``embed``, ``lm_head``,
-    ``router``, ``norm``, ``conv``, or ``vision`` to ``'adamw'``; all remaining 2D hidden
-    projection matrices are routed to ``'muon'``.
+    - ``'muon'``: 2D hidden Linear kernels and 3D routed MoE expert weights ``(E, d_in, d_out)``
+      whose lowercased path does not contain ``embed``, ``lm_head``, ``router``, ``norm``,
+      ``conv``, or ``vision``.
+    - ``'adamw_decay'``: remaining multi-dimensional weights (``ndim >= 2``) excluding ``embed``
+      and ``norm`` (e.g., ``router``, ``conv``, ``vision`` 2D/4D weights, untied ``lm_head``).
+    - ``'adamw_no_decay'``: ``embed`` weights and all 1D/0D parameters (``ndim <= 1``, e.g.,
+      ``RMSNorm`` scales).
     """
 
     def _label_leaf(path: tuple[Any, ...], leaf: jax.Array) -> str:
-        if leaf.ndim != 2:
-            return "adamw"
         key_str = "/".join(str(p) for p in path).lower()
-        if any(sub in key_str for sub in _ADAMW_PATH_SUBSTRINGS):
-            return "adamw"
-        return "muon"
+        if "embed" in key_str or "norm" in key_str or leaf.ndim <= 1:
+            return "adamw_no_decay"
+        if leaf.ndim in (2, 3) and not any(sub in key_str for sub in _ADAMW_PATH_SUBSTRINGS):
+            return "muon"
+        return "adamw_decay"
 
     return jax.tree_util.tree_map_with_path(_label_leaf, params)
 
@@ -116,8 +120,11 @@ def scale_by_muon(
             g_f32 = g.astype(jnp.float32)
             m_f32 = new_m.astype(jnp.float32)
             direction = ((1.0 - beta) * g_f32 + beta * m_f32) if nesterov else m_f32
-            orth = newton_schulz_5(direction, eps=eps)
-            rows, cols = g.shape
+            if direction.ndim == 3:
+                orth = jax.vmap(lambda x: newton_schulz_5(x, eps=eps))(direction)
+            else:
+                orth = newton_schulz_5(direction, eps=eps)
+            rows, cols = g.shape[-2], g.shape[-1]
             # Flax nnx.Linear uses (in_features, out_features), so d_out / d_in = cols / rows.
             aspect_scale = (max(1.0, cols / rows)) ** 0.5
             step = -lr * jnp.asarray(aspect_scale, dtype=jnp.float32) * orth
@@ -144,12 +151,13 @@ def scale_by_muon(
 
 
 def build_optimizer(cfg: LumenConfig, params: nnx.State) -> optax.GradientTransformation:
-    """Build hybrid Muon + AdamW optimizer with WSD schedule, muP scaling, and grad clipping."""
+    """Build hybrid Muon + AdamW optimizer with WSD schedule, strict muP scaling, and grad clip."""
     opt_cfg = cfg.optimizer
     width_scale = opt_cfg.base_d_model / cfg.d_model
 
     muon_schedule = build_wsd_schedule(cfg.wsd, opt_cfg.muon_lr * width_scale)
-    adamw_schedule = build_wsd_schedule(cfg.wsd, opt_cfg.adamw_lr * width_scale)
+    adamw_decay_schedule = build_wsd_schedule(cfg.wsd, opt_cfg.adamw_lr * width_scale)
+    adamw_no_decay_schedule = build_wsd_schedule(cfg.wsd, opt_cfg.adamw_lr)
 
     muon_tx = scale_by_muon(
         learning_rate=muon_schedule,
@@ -157,15 +165,28 @@ def build_optimizer(cfg: LumenConfig, params: nnx.State) -> optax.GradientTransf
         nesterov=True,
         weight_decay=opt_cfg.weight_decay,
     )
-    adamw_tx = optax.adamw(
-        learning_rate=adamw_schedule,
+    adamw_decay_tx = optax.adamw(
+        learning_rate=adamw_decay_schedule,
         b1=opt_cfg.beta1,
         b2=opt_cfg.beta2,
         weight_decay=opt_cfg.weight_decay,
+    )
+    adamw_no_decay_tx = optax.adamw(
+        learning_rate=adamw_no_decay_schedule,
+        b1=opt_cfg.beta1,
+        b2=opt_cfg.beta2,
+        weight_decay=0.0,
     )
 
     labels = partition_muon_adamw(params)
     return optax.chain(
         optax.clip_by_global_norm(opt_cfg.grad_clip_norm),
-        optax.multi_transform({"muon": muon_tx, "adamw": adamw_tx}, labels),
+        optax.multi_transform(
+            {
+                "muon": muon_tx,
+                "adamw_decay": adamw_decay_tx,
+                "adamw_no_decay": adamw_no_decay_tx,
+            },
+            labels,
+        ),
     )

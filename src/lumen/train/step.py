@@ -56,6 +56,8 @@ def make_train_step(
         loss_mask: jax.Array,
         vision_embeds: jax.Array | None = None,
         doc_ids: jax.Array | None = None,
+        images: jax.Array | None = None,
+        vision_slot_indices: jax.Array | None = None,
     ) -> tuple[nnx.State, optax.OptState, jax.Array | None, TrainStepMetrics]:
         def loss_fn(
             p: nnx.State,
@@ -68,8 +70,12 @@ def make_train_step(
                 router_biases=router_biases,
                 vision_embeds=vision_embeds,
                 doc_ids=doc_ids,
+                images=images,
+                vision_slot_indices=vision_slot_indices,
             )
-            total_loss, loss_metrics = compute_lumen_loss(output, targets, loss_mask, cfg)
+            total_loss, loss_metrics = compute_lumen_loss(
+                output, targets, loss_mask, cfg, doc_ids=doc_ids
+            )
             return total_loss, (loss_metrics, output.expert_loads)
 
         (_, (loss_metrics, expert_loads)), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)

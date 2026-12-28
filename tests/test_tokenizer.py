@@ -101,3 +101,24 @@ def test_save_path_creates_parent_dirs(tmp_path: Path) -> None:
     assert nested.exists()
     reloaded = LumenTokenizer.from_file(nested)
     assert reloaded.encode("abc def") == tok.encode("abc def")
+
+
+def test_heap_bpe_deterministic_and_preserves_merges(tmp_path: Path) -> None:
+    corpus = [
+        "def render_card(title: str) -> str:\n    return f'<div class=\"card\">{title}</div>'\n",
+        "function layout(items) { return items.map((x) => `<span>${x}</span>`).join(''); }",
+        "alpha beta gamma delta alpha beta gamma alpha beta epsilon zeta",
+        "encoder decoder optimizer scheduler checkpoint tokenizer attention projection",
+    ] * 15
+    p1 = tmp_path / "tok1.json"
+    p2 = tmp_path / "tok2.json"
+    t1 = train_bpe_tokenizer(corpus, vocab_size=400, save_path=p1)
+    t2 = train_bpe_tokenizer(corpus, vocab_size=400, save_path=p2)
+    assert p1.read_text(encoding="utf-8") == p2.read_text(encoding="utf-8")
+    assert t1.vocab_size == 400
+    assert t2.vocab_size == 400
+
+    sample = "def render_card(title: str) -> str:\n    return '<div class=\"card\">ok</div>'\n"
+    ids = t1.encode(sample)
+    assert t1.decode(ids, skip_special_tokens=False) == sample
+    assert t2.encode(sample) == ids

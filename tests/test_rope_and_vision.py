@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from flax import nnx
 
-from lumen.config import LumenConfig, count_parameters
+from lumen.config import LumenConfig, VisionConfig, count_parameters
 from lumen.model import (
     NativeVisionStem,
     PreprocessedImage,
@@ -105,3 +105,20 @@ def test_native_vision_stem_shape_grad_and_param_count() -> None:
     assert len(grad_leaves) > 0
     assert all(jnp.isfinite(g).all() for g in grad_leaves)
     assert any(jnp.any(g != 0.0) for g in grad_leaves)
+
+
+def test_native_vision_stem_encode_batch_and_patch_size_validation() -> None:
+    cfg = LumenConfig(d_model=128, num_layers=4)
+    stem = NativeVisionStem(cfg, rngs=nnx.Rngs(0))
+    batch = jax.random.normal(jax.random.key(9), (3, 64, 96, 3), dtype=jnp.float32)
+    batched = stem.encode_batch(batch)
+    stacked = jnp.stack([stem(batch[i]) for i in range(3)], axis=0)
+    assert batched.shape == (3, (64 // 32) * (96 // 32), cfg.d_model)
+    assert jnp.allclose(batched, stacked, atol=1e-5)
+
+    with pytest.raises(ValueError, match="4"):
+        stem.encode_batch(batch[0])
+
+    bad_cfg = LumenConfig(d_model=128, num_layers=4, vision=VisionConfig(patch_size=14))
+    with pytest.raises(ValueError, match="16"):
+        NativeVisionStem(bad_cfg, rngs=nnx.Rngs(0))
