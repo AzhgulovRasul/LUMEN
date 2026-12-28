@@ -24,7 +24,7 @@
 
 | Этап | Статус | Цель и основные модули | Явные Non-Goals | Критерии приёмки (Pass/Fail) |
 |---|---|---|---|---|
-| **M1** | `planned` | Фундамент репозитория, `LumenConfig` + конфиги Rung 0–3 и бейзлайнов, 64K BPE, `NativeVisionStem`, 1D/2D `MRoPE`, `GQAAttention`, `GatedDeltaNet`, `ModalityAwareMoE`, `MTPHead`, `LumenModel`, `Muon+AdamW+μP`, `WSD`, локальный `train_step` (`src/lumen/`, `configs/`, `tests/`). | Реальные стриминговые датасеты, `StorageBackend`, Kaggle runner, Pallas TPU ядра, HF PyTorch экспорт, Stage 3/4. | `uv run pytest`, `uv run ruff check .`, `uv run pyright` зелёные; все 4 конфига попадают в бюджеты параметров (±10%); паритет chunked vs recurrent DeltaNet `< 1e-4`; пройдены все 5 Review Focus тестов; мини-модель переобучается за 30 шагов (loss drop >50%) на текстовом и мультимодальном батче и детерминированно возобновляется с шага 15 (`max \|Δ\| < 1e-5`). |
+| **M1** | `done` | Фундамент репозитория, `LumenConfig` + конфиги Rung 0–3 и бейзлайнов, 64K BPE, `NativeVisionStem`, 1D/2D `MRoPE`, `GQAAttention`, `GatedDeltaNet`, `ModalityAwareMoE`, `MTPHead`, `LumenModel`, `Muon+AdamW+μP`, `WSD`, локальный `train_step` (`src/lumen/`, `configs/`, `tests/`). | Реальные стриминговые датасеты, `StorageBackend`, Kaggle runner, Pallas TPU ядра, HF PyTorch экспорт, Stage 3/4. | **PASS** (`2718e65..2b7d4cb`): `uv run --no-sync pytest -v` **44/44** green, `ruff` 0 ошибок, `pyright` 0 ошибок; точный 0-diff паритет параметров; паритет chunked vs recurrent DeltaNet `< 1e-4` (вкл. градиенты и `doc_ids`); все 5 Review Focus пройдены; фикс инвертированного Muon aspect-ratio scaling для Flax `(d_in, d_out)` (`2b7d4cb`). |
 | **M2** | `pending` | Стриминг пермиссивных данных, `StorageBackend` (HF Hub + Kaggle Datasets + GCS-адаптер), детерминированный Orbax-чекпоинтинг с ротацией, SPMD-шардинг, Kaggle TPU v5e-8 раннер (мягкий лимит 11ч15м) и оптимизированные Pallas TPU ядра. | Полные Rung 0 абляции, HF PyTorch экспорт, RLVR. | Детерминированное возобновление (`step`, `rng`, optimizer, `b_i`, dataloader cursor) с точностью лосса `< 1e-5`; smoke-прогон на Kaggle TPU v5e-8 с автосохранением и ротацией на HF Hub; Pallas vs portable parity `< 1e-3`. |
 | **M3** | `pending` | Конвертер `JAX Orbax → SafeTensors + HF PyTorch modeling_lumen.py` (`trust_remote_code`) и eval-обёртки (`lm-evaluation-harness`, `VLMEvalKit`, `LiveCodeBench`, `BFCL`, `Design2Code`, `RULER`). | Кастомные vLLM/SGLang раннеры, обучение моделей. | Численный паритет логитов JAX vs PyTorch (`max \|Δlogits\| < 1e-3` FP32, `< 1e-2` BF16) на текстовых и мультимодальных входах; end-to-end smoke-прогон всех eval-обёрток. |
 | **M4** | `pending` | Научная валидация на Kaggle TPU v5e-8: все 5 Rung 0 Ablation Gates (с Kill Rule) → Rung 1 (525M, Stage 1+2) → усечённый Rung 2 (1.26B, WSD Decay-ветка) + пакет заявки на грант Google TRC. | Обучение 4B флагмана, Stage 4 RLVR. | Воспроизводимые отчёты FLOP-matched BPB по всем 5 гейтам; зафиксированная финальная архитектура после Kill Rule; кривая scaling laws `145M → 525M → 1.26B`. |
@@ -33,9 +33,19 @@
 
 ---
 
+## Заметки к M2 (из аудита M1)
+
+- **Токенайзер (`tokenizers==1.0.1`):** в установленной версии удалён `BpeTrainer`, поэтому в M1 сделан детерминированный pure-Python byte-level BPE тренер с компиляцией в `CompiledTokenizer`. Для обучения полного словаря `64K` на реальных корпусах в M2 перейти на быстрый Rust-тренер (или зафиксировать `tokenizers<1.0`).
+- **Muon на 3D routed-экспертах MoE:** сейчас `w_gate`/`w_up`/`w_down` формы `(E, d, d_ff_exp)` идут в `adamw` (`ndim != 2`). До Ablation Gate 2 в M4 добавить `vmap(newton_schulz_5)` по оси экспертов `E`.
+- **Строгий μP и weight decay:** не применять `base_d_model / d_model` и `weight_decay` к эмбеддингам и 1D `RMSNorm`-параметрам в `build_optimizer`.
+- **MTP + `vision_stem` в реальном `train_step` M2:** передавать сырые пиксели через `model.vision_stem(pixels)` внутри `loss_fn` (иначе при предвычисленных `vision_embeds` weight decay будет затухать на `vision_stem`), и обнулять `next_token_embeds` / `loss_mask` на 2-токенных границах упакованных `doc_ids`.
+- **Локальное окружение Windows:** `.venv` собран на `C:\Users\mihal\AppData\Local\Programs\Python\Python311\python.exe` (`jax==0.10.2`, `flax==0.12.8`, `optax==0.2.9`, `tokenizers==1.0.1`), доступном внутри песочницы.
+
+---
+
 ## Пауза / Передача
 
-- **Сделано:** утверждён дизайн-документ `LUMEN`, созданы `docs/PROJECT_STATE.md` и детальный план реализации M1. Код и `git` ещё не создавались.
-- **Точка остановки:** согласование плана M1 (`2026-12-29-m1-lumen-core-architecture.md`) и выбор режима исполнения (`Subagent-driven` или `Native`).
+- **Сделано:** **Milestone 1 завершён и прошёл независимый аудит** (`2718e65..2b7d4cb`, 44/44 тестов, `ruff` и `pyright` — 0 ошибок). Все 5 инвариантов Review Focus подтверждены, включая фикс Muon aspect-ratio scaling для Flax `(d_in, d_out)` ядер (`2b7d4cb`).
+- **Точка остановки:** чистая ветка `master` после закрытия M1.
 - **Открытые ошибки:** нет.
-- **Следующий шаг:** после одобрения плана — запуск реализации M1 с Task 1 (инициализация `pyproject.toml`, `.gitignore`, `git init`, `LumenConfig`, конфиги лестницы масштабирования и счётчик параметров).
+- **Следующий шаг:** подготовить детальный план реализации **Milestone 2** (`StorageBackend` под бесплатные HF Hub / Kaggle Datasets + GCS-адаптер, стриминг пермиссивных данных, детерминированный Orbax-чекпоинтинг, SPMD-шардинг, Kaggle TPU v5e-8 11ч15м раннер и Pallas TPU ядра).
