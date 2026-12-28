@@ -172,6 +172,45 @@ def test_bpb_and_jsonl_logger_uploads_to_storage(tmp_path: Path) -> None:
     logger.close()
 
 
+def test_jsonl_logger_preserves_remote_history_on_cold_resume(tmp_path: Path) -> None:
+    storage = LocalStorage(tmp_path / "remote")
+    local_log = tmp_path / "ephemeral_work" / "metrics.jsonl"
+
+    # Session 1 writes steps 1 and 2 and flushes to remote storage
+    logger1 = JSONLMetricsLogger(
+        path=local_log,
+        storage=storage,
+        remote_path="logs/metrics.jsonl",
+    )
+    logger1.log(1, {"total_loss": 5.0})
+    logger1.log(2, {"total_loss": 4.0})
+    logger1.close()
+
+    # Wipe local disk to simulate cold resume
+    shutil.rmtree(local_log.parent)
+    assert not local_log.exists()
+
+    # Session 2 constructs a fresh logger pointing at the same remote_path
+    logger2 = JSONLMetricsLogger(
+        path=local_log,
+        storage=storage,
+        remote_path="logs/metrics.jsonl",
+    )
+    logger2.log(3, {"total_loss": 3.0})
+    logger2.close()
+
+    downloaded = storage.download_file("logs/metrics.jsonl", tmp_path / "verify.jsonl")
+    records = [
+        json.loads(line)
+        for line in downloaded.read_text(encoding="utf-8").strip().splitlines()
+    ]
+    assert records == [
+        {"step": 1, "total_loss": 5.0},
+        {"step": 2, "total_loss": 4.0},
+        {"step": 3, "total_loss": 3.0},
+    ]
+
+
 def test_wandb_logger_and_composite_logger(tmp_path: Path) -> None:
     fake_wandb = _FakeWandbModule()
     wandb_logger = WandbMetricsLogger(

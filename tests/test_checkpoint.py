@@ -472,3 +472,135 @@ def test_checkpoint_rotation_keeps_milestones_and_survives_upload_failure(
         assert _list_remote_step_dirs(remote_inner, "checkpoints") == {10, 30, 40}
     finally:
         ckpt.close()
+
+
+class _ImmutableDeleteStorage:
+    """Storage wrapper whose ``delete_prefix`` raises ``NotImplementedError`` (like Kaggle)."""
+
+    def __init__(self, inner: LocalStorage) -> None:
+        self._inner = inner
+
+    def exists(self, remote_path: str) -> bool:
+        return self._inner.exists(remote_path)
+
+    def list_prefix(self, prefix: str) -> list[RemoteObject]:
+        return self._inner.list_prefix(prefix)
+
+    def download_file(self, remote_path: str, local_path: Path) -> Path:
+        return self._inner.download_file(remote_path, local_path)
+
+    def download_dir(self, remote_prefix: str, local_dir: Path) -> Path:
+        return self._inner.download_dir(remote_prefix, local_dir)
+
+    def upload_file(self, local_path: Path, remote_path: str) -> None:
+        self._inner.upload_file(local_path, remote_path)
+
+    def upload_dir(self, local_dir: Path, remote_prefix: str) -> None:
+        self._inner.upload_dir(local_dir, remote_prefix)
+
+    def delete_prefix(self, remote_prefix: str) -> None:
+        raise NotImplementedError("Immutable storage does not support delete_prefix")
+
+
+def _list_local_step_dirs(local_dir: Path) -> set[int]:
+    if not local_dir.is_dir():
+        return set()
+    return {
+        int(entry.name)
+        for entry in local_dir.iterdir()
+        if entry.is_dir() and entry.name.isascii() and entry.name.isdigit()
+    }
+
+
+def test_local_checkpoint_pruning_and_immutable_remote_delete(tmp_path: Path) -> None:
+    cfg = _tiny_cfg(d_model=64)
+    _, params, _, opt_state = _init_model_and_opt(cfg, seed=13)
+    router_biases = jnp.zeros((3, 4), dtype=jnp.float32)
+
+    def _make_payload(step: int) -> CheckpointPayload:
+        return CheckpointPayload(
+            params=params,
+            opt_state=opt_state,
+            router_biases=router_biases,
+            rng_key=jax.random.key(step),
+            step=step,
+            tokens_seen=step * 32,
+            stage=1,
+            cursor=DataCursor(samples_emitted=step),
+            metrics={"total_loss": float(100 - step)},
+        )
+
+    # 1. Local-only mode (storage=None): prunes local dirs keeping keep_last + milestones
+    local_only_dir = tmp_path / "local_only"
+    local_ckpt = LumenCheckpointer(
+        cfg,
+        CheckpointConfig(
+            local_dir=local_only_dir,
+            keep_last=2,
+            milestone_steps=(10,),
+            async_remote_upload=False,
+        ),
+        storage=None,
+    )
+    try:
+        for step in (10, 20, 30, 40):
+            local_ckpt.save(_make_payload(step))
+        assert _list_local_step_dirs(local_only_dir) == {10, 30, 40}
+    finally:
+        local_ckpt.close()
+
+    # 2. Remote mode: prunes local dirs after successful upload, NOT on failed upload
+    remote_inner = LocalStorage(tmp_path / "remote_local_prune")
+    failing_storage = _FailOnStepUploadStorage(remote_inner, fail_substring="step_00000050")
+    remote_local_dir = tmp_path / "local_with_remote"
+    remote_ckpt = LumenCheckpointer(
+        cfg,
+        CheckpointConfig(
+            local_dir=remote_local_dir,
+            remote_prefix="checkpoints",
+            keep_last=2,
+            milestone_steps=(10,),
+            async_remote_upload=True,
+        ),
+        storage=failing_storage,
+    )
+    try:
+        for step in (10, 20, 30, 40):
+            remote_ckpt.save(_make_payload(step))
+        remote_ckpt.flush_remote()
+        assert _list_local_step_dirs(remote_local_dir) == {10, 30, 40}
+        assert _list_remote_step_dirs(remote_inner, "checkpoints") == {10, 30, 40}
+
+        # Step 50 upload fails -> local dirs must NOT be pruned (step 30 must remain)
+        remote_ckpt.save(_make_payload(50))
+        with pytest.raises(RuntimeError, match="Simulated upload failure"):
+            remote_ckpt.flush_remote()
+        assert _list_local_step_dirs(remote_local_dir) == {10, 30, 40, 50}
+        assert _list_remote_step_dirs(remote_inner, "checkpoints") == {10, 30, 40}
+    finally:
+        remote_ckpt.close()
+
+    # 3. Immutable remote storage (delete_prefix raises NotImplementedError):
+    #    upload succeeds and local pruning still runs cleanly.
+    imm_inner = LocalStorage(tmp_path / "remote_imm")
+    imm_storage = _ImmutableDeleteStorage(imm_inner)
+    imm_local_dir = tmp_path / "local_imm"
+    imm_ckpt = LumenCheckpointer(
+        cfg,
+        CheckpointConfig(
+            local_dir=imm_local_dir,
+            remote_prefix="checkpoints",
+            keep_last=2,
+            milestone_steps=(10,),
+            async_remote_upload=True,
+        ),
+        storage=imm_storage,
+    )
+    try:
+        for step in (10, 20, 30, 40):
+            imm_ckpt.save(_make_payload(step))
+        imm_ckpt.flush_remote()
+        assert _list_local_step_dirs(imm_local_dir) == {10, 30, 40}
+        assert _list_remote_step_dirs(imm_inner, "checkpoints") == {10, 20, 30, 40}
+    finally:
+        imm_ckpt.close()

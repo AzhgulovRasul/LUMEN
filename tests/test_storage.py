@@ -91,7 +91,10 @@ class _FakeHfApi:
     def hf_hub_download(self, **kwargs: Any) -> str:
         self._record_and_maybe_fail("hf_hub_download", kwargs)
         local_dir = Path(kwargs["local_dir"])
-        out = local_dir / Path(kwargs["filename"]).name
+        cache_file = local_dir / ".cache" / "huggingface" / "download" / "meta.json"
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text("{}", encoding="utf-8")
+        out = local_dir / Path(*kwargs["filename"].split("/"))
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(b"hf-file-content")
         return str(out)
@@ -99,6 +102,9 @@ class _FakeHfApi:
     def snapshot_download(self, **kwargs: Any) -> str:
         self._record_and_maybe_fail("snapshot_download", kwargs)
         local_dir = Path(kwargs["local_dir"])
+        cache_file = local_dir / ".cache" / "huggingface" / "download" / "meta.json"
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text("{}", encoding="utf-8")
         patterns = kwargs.get("allow_patterns", "")
         prefix = patterns.rstrip("/*") if isinstance(patterns, str) else ""
         target = local_dir / prefix / "model.bin" if prefix else local_dir / "model.bin"
@@ -309,8 +315,12 @@ def test_storage_security_retry_and_safe_rotation(tmp_path: Path) -> None:
     ]
     dl_file = hf.download_file("checkpoints/step_10/state.bin", tmp_path / "hf_dl" / "local.bin")
     assert dl_file.read_bytes() == b"hf-file-content"
+    assert not (dl_file.parent / ".cache").exists()
+    assert not (dl_file.parent / "checkpoints").exists()
     dl_dir = hf.download_dir("checkpoints/step_10", tmp_path / "hf_dir")
     assert (dl_dir / "model.bin").read_bytes() == b"hf-dir-content"
+    assert not (dl_dir / ".cache").exists()
+    assert not (dl_dir / "checkpoints").exists()
     hf.delete_prefix("checkpoints/step_10")
     assert any(c[0] == "delete_folder" for c in fake_api.calls)
 
@@ -337,9 +347,33 @@ def test_kaggle_dataset_and_gcs_storage_with_mock_clients(tmp_path: Path) -> Non
         if cmd[:3] == ["kaggle", "datasets", "files"]:
             return (
                 "name,size,creationDate\n"
-                "checkpoints/step_10/meta.json,128,2026-12-28\n"
+                "checkpoints/step_00000010/meta.json,128,2026-12-28\n"
+                "checkpoints/step_00000010/nested/weights.bin,64,2026-12-28\n"
                 "shards/s0.bin,4096,2026-12-28\n"
             )
+        if cmd[:3] == ["kaggle", "datasets", "download"]:
+            p_idx = cmd.index("-p")
+            stage_dir = Path(cmd[p_idx + 1])
+            if "-f" in cmd:
+                f_idx = cmd.index("-f")
+                remote_name = cmd[f_idx + 1]
+                if remote_name == "shards/s0.bin":
+                    # Kaggle CLI often extracts single-file downloads flat by basename
+                    out = stage_dir / Path(remote_name).name
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_bytes(b"kaggle-shard-bytes")
+                elif remote_name == "logs/metrics.jsonl":
+                    out = stage_dir / Path(*remote_name.split("/"))
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_text('{"step": 1}\n', encoding="utf-8")
+            else:
+                ckpt_dir = stage_dir / "checkpoints" / "step_00000010"
+                (ckpt_dir / "nested").mkdir(parents=True, exist_ok=True)
+                (ckpt_dir / "meta.json").write_text('{"step": 10}', encoding="utf-8")
+                (ckpt_dir / "nested" / "weights.bin").write_bytes(b"kaggle-weights")
+                other_dir = stage_dir / "shards"
+                other_dir.mkdir(parents=True, exist_ok=True)
+                (other_dir / "s0.bin").write_bytes(b"other-shard")
         return "ok"
 
     kaggle = KaggleDatasetStorage(
@@ -348,9 +382,10 @@ def test_kaggle_dataset_and_gcs_storage_with_mock_clients(tmp_path: Path) -> Non
         sleep_fn=lambda _: None,
     )
     assert kaggle.list_prefix("checkpoints") == [
-        RemoteObject("checkpoints/step_10/meta.json", 128)
+        RemoteObject("checkpoints/step_00000010/meta.json", 128),
+        RemoteObject("checkpoints/step_00000010/nested/weights.bin", 64),
     ]
-    assert kaggle.exists("checkpoints/step_10/meta.json")
+    assert kaggle.exists("checkpoints/step_00000010/meta.json")
     assert not kaggle.exists("checkpoints/step_99/meta.json")
 
     src_dir = tmp_path / "k_src"
@@ -363,12 +398,30 @@ def test_kaggle_dataset_and_gcs_storage_with_mock_clients(tmp_path: Path) -> Non
     kaggle.upload_file(src_dir / "data.bin", "shards/data.bin")
     assert any(cmd[:3] == ["kaggle", "datasets", "version"] for cmd in kaggle_cmds)
 
-    dl_file = kaggle.download_file("shards/s0.bin", tmp_path / "k_dl" / "s0.bin")
-    assert dl_file == tmp_path / "k_dl" / "s0.bin"
+    # download_file relocates to an arbitrary target filename (both flat & nested extraction)
+    dl_file = kaggle.download_file("shards/s0.bin", tmp_path / "k_dl" / "custom_name.bin")
+    assert dl_file == tmp_path / "k_dl" / "custom_name.bin"
+    assert dl_file.read_bytes() == b"kaggle-shard-bytes"
     assert any(cmd[:3] == ["kaggle", "datasets", "download"] for cmd in kaggle_cmds)
 
-    dl_dir = kaggle.download_dir("checkpoints/step_10", tmp_path / "k_dir")
+    dl_nested_file = kaggle.download_file(
+        "logs/metrics.jsonl", tmp_path / "k_dl" / "restored.jsonl"
+    )
+    assert dl_nested_file.read_text(encoding="utf-8") == '{"step": 1}\n'
+
+    with pytest.raises(FileNotFoundError):
+        kaggle.download_file("does/not/exist.bin", tmp_path / "k_dl" / "missing.bin")
+
+    # download_dir flattens checkpoints/step_00000010 directly into local_dir
+    dl_dir = kaggle.download_dir("checkpoints/step_00000010", tmp_path / "k_dir")
     assert dl_dir == tmp_path / "k_dir"
+    assert (dl_dir / "meta.json").read_text(encoding="utf-8") == '{"step": 10}'
+    assert (dl_dir / "nested" / "weights.bin").read_bytes() == b"kaggle-weights"
+    assert not (dl_dir / "checkpoints").exists()
+    assert not (dl_dir / "shards").exists()
+
+    with pytest.raises(FileNotFoundError):
+        kaggle.download_dir("checkpoints/step_99999999", tmp_path / "k_dir_missing")
 
     with pytest.raises(ValueError):
         KaggleDatasetStorage(dataset_slug="invalid-slug", runner=_fake_runner)

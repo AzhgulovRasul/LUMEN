@@ -56,6 +56,13 @@ class JSONLMetricsLogger:
         self.remote_path = normalize_remote_path(remote_path) if remote_path is not None else None
         self._file: TextIO | None = None
         self._closed = False
+        if (
+            self.storage is not None
+            and self.remote_path is not None
+            and not self.path.exists()
+            and self.storage.exists(self.remote_path)
+        ):
+            self.storage.download_file(self.remote_path, self.path)
 
     def _ensure_open(self) -> TextIO:
         if self._closed:

@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+import threading
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -24,6 +26,7 @@ from lumen.storage.base import (
     prune_checkpoint_steps,
 )
 
+_LOCAL_STEP_RE = re.compile(r"^\d+$")
 _REMOTE_STEP_RE = re.compile(r"^step_(\d+)$")
 
 
@@ -90,6 +93,8 @@ class LumenCheckpointer:
             else None
         )
         self._pending_futures: list[Future[None]] = []
+        self._pending_steps: set[int] = set()
+        self._lock = threading.Lock()
         self._closed = False
 
     def _remote_step_prefix(self, step: int) -> str:
@@ -111,9 +116,40 @@ class LumenCheckpointer:
             return []
         steps: list[int] = []
         for entry in self._local_dir.iterdir():
-            if entry.is_dir() and entry.name.isdigit():
+            if entry.is_dir() and _LOCAL_STEP_RE.match(entry.name) is not None:
                 steps.append(int(entry.name))
         return sorted(steps)
+
+    def _prune_local(self, active_step: int) -> None:
+        local_steps = self._list_local_steps()
+        to_prune = prune_checkpoint_steps(
+            local_steps,
+            keep_last=self.ckpt_cfg.keep_last,
+            keep_milestones=self.ckpt_cfg.milestone_steps,
+        )
+        with self._lock:
+            protected = set(self._pending_steps)
+        protected.add(active_step)
+        for old_step in to_prune:
+            if old_step in protected:
+                continue
+            step_dir = self._local_step_dir(old_step)
+            if step_dir.is_dir():
+                shutil.rmtree(step_dir, ignore_errors=False)
+
+    def _drain_completed_futures(self) -> None:
+        if not self._pending_futures:
+            return
+        done: list[Future[None]] = []
+        still_pending: list[Future[None]] = []
+        for fut in self._pending_futures:
+            if fut.done():
+                done.append(fut)
+            else:
+                still_pending.append(fut)
+        self._pending_futures = still_pending
+        for fut in done:
+            fut.result()
 
     def _list_remote_steps(self) -> list[int]:
         if self.storage is None:
@@ -132,18 +168,26 @@ class LumenCheckpointer:
 
     def _upload_and_prune_remote(self, step_dir: Path, step: int) -> None:
         assert self.storage is not None
-        self.storage.upload_dir(step_dir, self._remote_step_prefix(step))
-        # Prune older remote checkpoints ONLY after upload_dir succeeds.
-        remote_steps = self._list_remote_steps()
-        to_prune = prune_checkpoint_steps(
-            remote_steps,
-            keep_last=self.ckpt_cfg.keep_last,
-            keep_milestones=self.ckpt_cfg.milestone_steps,
-        )
-        for old_step in to_prune:
-            if old_step == step:
-                continue
-            self.storage.delete_prefix(self._remote_step_prefix(old_step))
+        try:
+            self.storage.upload_dir(step_dir, self._remote_step_prefix(step))
+            # Prune older remote checkpoints ONLY after upload_dir succeeds.
+            remote_steps = self._list_remote_steps()
+            to_prune = prune_checkpoint_steps(
+                remote_steps,
+                keep_last=self.ckpt_cfg.keep_last,
+                keep_milestones=self.ckpt_cfg.milestone_steps,
+            )
+            for old_step in to_prune:
+                if old_step == step:
+                    continue
+                try:
+                    self.storage.delete_prefix(self._remote_step_prefix(old_step))
+                except NotImplementedError:
+                    break
+            self._prune_local(active_step=step)
+        finally:
+            with self._lock:
+                self._pending_steps.discard(step)
 
     def save(self, payload: CheckpointPayload, *, blocking_remote: bool = False) -> Path:
         """Save ``payload`` atomically via Orbax and optionally sync to ``storage``."""
@@ -181,27 +225,34 @@ class LumenCheckpointer:
             "metrics": {str(k): float(v) for k, v in payload.metrics.items()},
         }
 
-        mgr = self._open_manager()
-        try:
-            mgr.save(
-                payload.step,
-                args=ocp.args.Composite(
-                    params=ocp.args.StandardSave(payload.params),
-                    opt_state=ocp.args.StandardSave(payload.opt_state),
-                    router_biases=ocp.args.StandardSave({"value": biases_to_save}),
-                    rng_key_data=ocp.args.StandardSave({"value": rng_key_data}),
-                    metadata=ocp.args.JsonSave(metadata_dict),
-                ),
-                force=True,
-            )
-            mgr.wait_until_finished()
-        finally:
-            mgr.close()
-
-        step_dir = self._local_step_dir(payload.step)
-
         if self.storage is not None:
-            if self._executor is not None and not blocking_remote:
+            self._drain_completed_futures()
+            with self._lock:
+                self._pending_steps.add(payload.step)
+
+        try:
+            mgr = self._open_manager()
+            try:
+                mgr.save(
+                    payload.step,
+                    args=ocp.args.Composite(
+                        params=ocp.args.StandardSave(payload.params),
+                        opt_state=ocp.args.StandardSave(payload.opt_state),
+                        router_biases=ocp.args.StandardSave({"value": biases_to_save}),
+                        rng_key_data=ocp.args.StandardSave({"value": rng_key_data}),
+                        metadata=ocp.args.JsonSave(metadata_dict),
+                    ),
+                    force=True,
+                )
+                mgr.wait_until_finished()
+            finally:
+                mgr.close()
+
+            step_dir = self._local_step_dir(payload.step)
+
+            if self.storage is None:
+                self._prune_local(active_step=payload.step)
+            elif self._executor is not None and not blocking_remote:
                 fut = self._executor.submit(
                     self._upload_and_prune_remote, step_dir, payload.step
                 )
@@ -209,6 +260,11 @@ class LumenCheckpointer:
             else:
                 self.flush_remote()
                 self._upload_and_prune_remote(step_dir, payload.step)
+        except BaseException:
+            if self.storage is not None:
+                with self._lock:
+                    self._pending_steps.discard(payload.step)
+            raise
 
         return step_dir
 

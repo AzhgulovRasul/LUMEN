@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -99,37 +100,66 @@ class KaggleDatasetStorage:
     def download_file(self, remote_path: str, local_path: Path) -> Path:
         norm = normalize_remote_path(remote_path)
         dst = Path(local_path)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        self._run(
-            [
-                "kaggle",
-                "datasets",
-                "download",
-                self.dataset_slug,
-                "-f",
-                norm,
-                "-p",
-                str(dst.parent),
-                "--unzip",
-            ]
-        )
+        with tempfile.TemporaryDirectory(prefix="lumen_kaggle_dl_") as tmp:
+            stage_dir = Path(tmp)
+            self._run(
+                [
+                    "kaggle",
+                    "datasets",
+                    "download",
+                    self.dataset_slug,
+                    "-f",
+                    norm,
+                    "-p",
+                    str(stage_dir),
+                    "--unzip",
+                ]
+            )
+            nested_candidate = stage_dir / Path(*norm.split("/"))
+            flat_candidate = stage_dir / Path(norm).name
+            if nested_candidate.is_file():
+                src = nested_candidate
+            elif flat_candidate.is_file():
+                src = flat_candidate
+            else:
+                raise FileNotFoundError(
+                    f"Remote file {norm!r} not found in Kaggle dataset {self.dataset_slug}"
+                )
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=".lumen_tmp_")
+            os.close(fd)
+            tmp_dst = Path(tmp_name)
+            try:
+                shutil.copy2(src, tmp_dst)
+                os.replace(tmp_dst, dst)
+            except BaseException:
+                tmp_dst.unlink(missing_ok=True)
+                raise
         return dst
 
     def download_dir(self, remote_prefix: str, local_dir: Path) -> Path:
-        normalize_remote_path(remote_prefix)
+        norm = normalize_remote_path(remote_prefix)
         dst_dir = Path(local_dir)
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        self._run(
-            [
-                "kaggle",
-                "datasets",
-                "download",
-                self.dataset_slug,
-                "-p",
-                str(dst_dir),
-                "--unzip",
-            ]
-        )
+        with tempfile.TemporaryDirectory(prefix="lumen_kaggle_dl_") as tmp:
+            stage_dir = Path(tmp)
+            self._run(
+                [
+                    "kaggle",
+                    "datasets",
+                    "download",
+                    self.dataset_slug,
+                    "-p",
+                    str(stage_dir),
+                    "--unzip",
+                ]
+            )
+            src_dir = stage_dir / Path(*norm.split("/"))
+            if not src_dir.is_dir():
+                raise FileNotFoundError(
+                    f"Remote prefix {norm!r} not found in Kaggle dataset {self.dataset_slug}"
+                )
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
         return dst_dir
 
     def upload_file(self, local_path: Path, remote_path: str) -> None:

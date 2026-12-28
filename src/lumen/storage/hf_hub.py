@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -97,17 +98,17 @@ class HFHubStorage:
         norm = normalize_remote_path(remote_path)
         dst = Path(local_path)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        downloaded = self._call(
-            lambda: self._api.hf_hub_download(
-                repo_id=self.repo_id,
-                filename=norm,
-                repo_type=self.repo_type,
-                token=self.token,
-                local_dir=str(dst.parent),
+        with tempfile.TemporaryDirectory(prefix="lumen_hf_dl_") as tmp:
+            downloaded = self._call(
+                lambda: self._api.hf_hub_download(
+                    repo_id=self.repo_id,
+                    filename=norm,
+                    repo_type=self.repo_type,
+                    token=self.token,
+                    local_dir=tmp,
+                )
             )
-        )
-        src = Path(downloaded)
-        if src.resolve() != dst.resolve():
+            src = Path(downloaded)
             shutil.copy2(src, dst)
         return dst
 
@@ -115,24 +116,20 @@ class HFHubStorage:
         norm = normalize_remote_path(remote_prefix)
         dst_dir = Path(local_dir)
         dst_dir.mkdir(parents=True, exist_ok=True)
-        self._call(
-            lambda: self._api.snapshot_download(
-                repo_id=self.repo_id,
-                repo_type=self.repo_type,
-                token=self.token,
-                allow_patterns=f"{norm}/**",
-                local_dir=str(dst_dir),
+        with tempfile.TemporaryDirectory(prefix="lumen_hf_dl_") as tmp:
+            stage_dir = Path(tmp)
+            self._call(
+                lambda: self._api.snapshot_download(
+                    repo_id=self.repo_id,
+                    repo_type=self.repo_type,
+                    token=self.token,
+                    allow_patterns=f"{norm}/**",
+                    local_dir=str(stage_dir),
+                )
             )
-        )
-        nested = dst_dir / Path(*norm.split("/"))
-        if nested.is_dir() and nested.resolve() != dst_dir.resolve():
-            for item in sorted(nested.rglob("*")):
-                if not item.is_file():
-                    continue
-                target = dst_dir / item.relative_to(nested)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(item), str(target))
-            shutil.rmtree(nested, ignore_errors=True)
+            nested = stage_dir / Path(*norm.split("/"))
+            if nested.is_dir():
+                shutil.copytree(nested, dst_dir, dirs_exist_ok=True)
         return dst_dir
 
     def upload_file(self, local_path: Path, remote_path: str) -> None:
