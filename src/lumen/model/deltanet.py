@@ -324,9 +324,15 @@ class GatedDeltaNet(nnx.Module):
             else None
         )
 
-        q = jax.nn.silu(self.q_conv(self.q_proj(x).astype(orig_dtype), seg_id=seg_id))
-        k = jax.nn.silu(self.k_conv(self.k_proj(x).astype(orig_dtype), seg_id=seg_id))
-        v = jax.nn.silu(self.v_conv(self.v_proj(x).astype(orig_dtype), seg_id=seg_id))
+        q = jax.nn.silu(
+            self.q_conv(self.q_proj(x).astype(orig_dtype), seg_id=seg_id).astype(jnp.float32)
+        ).astype(orig_dtype)
+        k = jax.nn.silu(
+            self.k_conv(self.k_proj(x).astype(orig_dtype), seg_id=seg_id).astype(jnp.float32)
+        ).astype(orig_dtype)
+        v = jax.nn.silu(
+            self.v_conv(self.v_proj(x).astype(orig_dtype), seg_id=seg_id).astype(jnp.float32)
+        ).astype(orig_dtype)
 
         q = _l2_normalize(q.reshape(b, t, self.num_heads, self.head_dim)).astype(orig_dtype)
         k = _l2_normalize(k.reshape(b, t, self.num_heads, self.head_dim)).astype(orig_dtype)

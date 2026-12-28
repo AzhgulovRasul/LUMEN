@@ -161,7 +161,8 @@ class NativeVisionStem(nnx.Module):
             )
 
         x = pixels[None, ...]
-        x = jax.nn.gelu(self.conv1(x))
+        conv1_out = self.conv1(x)
+        x = jax.nn.gelu(conv1_out.astype(jnp.float32)).astype(conv1_out.dtype)
         x = self.conv2(x)
         x = x[0]  # (H // 16, W // 16, d_model)
 

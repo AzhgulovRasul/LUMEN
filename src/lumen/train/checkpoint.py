@@ -278,7 +278,7 @@ class LumenCheckpointer:
     def restore(
         self,
         template_params: nnx.State,
-        template_opt_state: optax.OptState,
+        template_opt_state: optax.OptState | None,
         template_router_biases: jax.Array | None,
         step: int | None = None,
     ) -> CheckpointPayload:

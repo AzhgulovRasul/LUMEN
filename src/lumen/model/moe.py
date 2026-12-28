@@ -26,7 +26,10 @@ class SwiGLU(nnx.Module):
         self.w_down = nnx.Linear(d_ff, d_model, use_bias=False, rngs=rngs)
 
     def __call__(self, x: jax.Array) -> jax.Array:
-        return self.w_down(jax.nn.silu(self.w_gate(x)) * self.w_up(x))
+        gate = self.w_gate(x)
+        return self.w_down(
+            jax.nn.silu(gate.astype(jnp.float32)).astype(gate.dtype) * self.w_up(x)
+        )
 
 
 class MoEOutput(NamedTuple):
@@ -110,7 +113,7 @@ class ModalityAwareMoE(nnx.Module):
 
         gate = jnp.einsum("nd,edf->nef", x_flat, w_gate)
         up = jnp.einsum("nd,edf->nef", x_flat, w_up)
-        expert_hidden = jax.nn.silu(gate) * up
+        expert_hidden = jax.nn.silu(gate.astype(jnp.float32)).astype(orig_dtype) * up
         expert_out = jnp.einsum("nef,efd->ned", expert_hidden, w_down)
         routed_out = jnp.einsum("ne,ned->nd", expert_weights, expert_out).reshape(orig_shape)
 
