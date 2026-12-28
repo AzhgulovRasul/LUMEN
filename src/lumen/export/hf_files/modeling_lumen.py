@@ -306,8 +306,13 @@ class LumenGQAAttention(nn.Module):
                     f"got {tuple(attention_mask.shape)}"
                 )
 
+        has_valid = mask.any(dim=-1, keepdim=True)
         scores = scores.masked_fill(~mask, float("-inf"))
-        attn_weights = torch.softmax(scores, dim=-1)
+        attn_weights = torch.where(
+            has_valid,
+            torch.softmax(scores.masked_fill(~has_valid, 0.0), dim=-1),
+            torch.zeros_like(scores),
+        )
         out = torch.einsum("bhts,bshd->bthd", attn_weights, v_exp.to(torch.float32))
         out = out.reshape(b, t_q, self.d_model).to(orig_dtype)
         return self.o_proj(out).to(orig_dtype), present_kv
@@ -398,6 +403,7 @@ class LumenGatedDeltaNet(nn.Module):
         self,
         x: torch.Tensor,
         doc_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
         past_state: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
     ) -> tuple[
@@ -413,26 +419,43 @@ class LumenGatedDeltaNet(nn.Module):
         orig_dtype = x.dtype
         reset = _compute_doc_reset(doc_ids, b, t, x.device)
         seg_id = torch.cumsum(reset.to(torch.int32), dim=1) if doc_ids is not None else None
+        valid_mask: torch.Tensor | None = None
+        if attention_mask is not None:
+            if attention_mask.ndim != 2 or attention_mask.shape[0] != b or attention_mask.shape[1] < t:
+                raise ValueError(
+                    f"Expected 2D attention_mask with batch {b} and length >= {t}, "
+                    f"got {tuple(attention_mask.shape)}"
+                )
+            valid_mask = attention_mask[:, -t:].to(torch.bool)
 
         past_m = past_state[0] if past_state is not None else None
         past_q_conv = past_state[1] if past_state is not None else None
         past_k_conv = past_state[2] if past_state is not None else None
         past_v_conv = past_state[3] if past_state is not None else None
 
+        q_in = self.q_proj(x).to(orig_dtype)
+        k_in = self.k_proj(x).to(orig_dtype)
+        v_in = self.v_proj(x).to(orig_dtype)
+        if valid_mask is not None:
+            mask_f = valid_mask.unsqueeze(-1)
+            q_in = torch.where(mask_f, q_in, torch.zeros_like(q_in))
+            k_in = torch.where(mask_f, k_in, torch.zeros_like(k_in))
+            v_in = torch.where(mask_f, v_in, torch.zeros_like(v_in))
+
         q_conv_out, next_q_conv = self.q_conv(
-            self.q_proj(x).to(orig_dtype),
+            q_in,
             seg_id=seg_id,
             conv_state=past_q_conv,
             use_cache=use_cache,
         )
         k_conv_out, next_k_conv = self.k_conv(
-            self.k_proj(x).to(orig_dtype),
+            k_in,
             seg_id=seg_id,
             conv_state=past_k_conv,
             use_cache=use_cache,
         )
         v_conv_out, next_v_conv = self.v_conv(
-            self.v_proj(x).to(orig_dtype),
+            v_in,
             seg_id=seg_id,
             conv_state=past_v_conv,
             use_cache=use_cache,
@@ -480,9 +503,14 @@ class LumenGatedDeltaNet(nn.Module):
                 bt = beta[:, step_idx, :, None, None]
 
                 k_dot_m = torch.einsum("bhk,bhkv->bhv", kt, state)
-                state = at * (
+                next_state = at * (
                     state - bt * torch.einsum("bhk,bhv->bhkv", kt, k_dot_m)
                 ) + bt * torch.einsum("bhk,bhv->bhkv", kt, vt)
+                if valid_mask is not None:
+                    step_valid = valid_mask[:, step_idx]
+                    state = torch.where(step_valid[:, None, None, None], next_state, state)
+                else:
+                    state = next_state
                 ot = torch.einsum("bhk,bhkv->bhv", qt, state)
                 outs.append(ot)
             out_seq = torch.stack(outs, dim=1).to(orig_dtype)
@@ -706,6 +734,7 @@ class LumenBlock(nn.Module):
             mixer_out, present_dn = self.mixer(
                 normed,
                 doc_ids=doc_ids,
+                attention_mask=attention_mask,
                 past_state=past_dn,
                 use_cache=use_cache,
             )

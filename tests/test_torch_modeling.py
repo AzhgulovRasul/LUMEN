@@ -231,3 +231,43 @@ def test_hf_files_are_strictly_self_contained() -> None:
         vision_slot_indices=vision_slot_indices,
     )
     assert gen_mm.shape == (1, 5 + 3)
+
+
+def test_left_padded_attention_mask_no_nan_and_matches_unpadded() -> None:
+    """Regression: left-padded attention_mask must not produce NaN or drift real tokens."""
+    torch.manual_seed(123)
+    cfg = _tiny_hf_config(arch_mode="hybrid_moe", tie_word_embeddings=True, mtp_num_steps=1)
+    cfg.num_hidden_layers = 5  # Layer 3 is GQA, layer 4 is DeltaNet
+    model = LumenForCausalLM(cfg)
+    model.eval()
+
+    seq_real = torch.tensor([[11, 22, 33]], dtype=torch.long)
+    padded_ids = torch.tensor(
+        [
+            [0, 0, 11, 22, 33],
+            [5, 6, 7, 8, 9],
+        ],
+        dtype=torch.long,
+    )
+    attention_mask = torch.tensor(
+        [
+            [0, 0, 1, 1, 1],
+            [1, 1, 1, 1, 1],
+        ],
+        dtype=torch.long,
+    )
+
+    with torch.no_grad():
+        padded_out = model(input_ids=padded_ids, attention_mask=attention_mask)
+        unpadded_out = model(input_ids=seq_real)
+
+    assert padded_out.logits is not None
+    assert unpadded_out.logits is not None
+    assert torch.isfinite(padded_out.logits).all()
+
+    real_logits_from_padded = padded_out.logits[0:1, 2:, :]
+    max_abs_diff = float(torch.max(torch.abs(real_logits_from_padded - unpadded_out.logits)).item())
+    assert max_abs_diff < 1e-4, (
+        f"Left-padded real-token logits drifted from unpadded: max |Δ|={max_abs_diff}"
+    )
+
