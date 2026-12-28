@@ -1,0 +1,372 @@
+"""SPMD jax.sharding mesh, FSDP+EP sharding policies, and donated sharded train step."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+from flax import nnx
+from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec
+
+from lumen.config import LumenConfig
+from lumen.model.lumen import LumenModel, compute_lumen_loss
+from lumen.model.moe import update_router_biases
+from lumen.train.step import TrainStepMetrics, _freeze_vision_leaves
+
+_MeshLike = Mesh | AbstractMesh
+_MOE_EXPERT_WEIGHT_NAMES: tuple[str, ...] = ("w_gate", "w_up", "w_down")
+
+
+@dataclass(frozen=True)
+class MeshConfig:
+    """2D SPMD device mesh configuration for ``("fsdp", "ep")`` parallelism.
+
+    Set ``fsdp=0`` to auto-infer ``fsdp = len(devices) // ep`` (defaulting to
+    ``(len(devices), 1)`` when ``ep=1``) inside :func:`create_device_mesh`.
+    """
+
+    fsdp: int = 1
+    ep: int = 1
+
+    def __post_init__(self) -> None:
+        if isinstance(self.fsdp, bool) or not isinstance(self.fsdp, int) or self.fsdp < 0:
+            raise ValueError(f"MeshConfig.fsdp must be a non-negative int, got {self.fsdp!r}")
+        if isinstance(self.ep, bool) or not isinstance(self.ep, int) or self.ep < 1:
+            raise ValueError(f"MeshConfig.ep must be a positive int, got {self.ep!r}")
+
+
+def create_device_mesh(
+    mesh_cfg: MeshConfig,
+    devices: Sequence[Any] | None = None,
+) -> Mesh:
+    """Create a 2D :class:`jax.sharding.Mesh` over axes ``("fsdp", "ep")``."""
+    dev_list = list(jax.devices()) if devices is None else list(devices)
+    num_devices = len(dev_list)
+    if num_devices == 0:
+        raise ValueError("At least one JAX device is required to create a device mesh")
+
+    if mesh_cfg.fsdp == 0:
+        if num_devices % mesh_cfg.ep != 0:
+            raise ValueError(
+                f"Cannot auto-infer fsdp for {num_devices} devices with ep={mesh_cfg.ep}: "
+                f"{num_devices} is not divisible by {mesh_cfg.ep}"
+            )
+        fsdp_size = num_devices // mesh_cfg.ep
+        ep_size = mesh_cfg.ep
+    else:
+        fsdp_size = mesh_cfg.fsdp
+        ep_size = mesh_cfg.ep
+        if fsdp_size * ep_size != num_devices:
+            raise ValueError(
+                f"MeshConfig(fsdp={fsdp_size}, ep={ep_size}) requires "
+                f"{fsdp_size * ep_size} devices, got {num_devices}"
+            )
+
+    device_grid = np.asarray(dev_list).reshape(fsdp_size, ep_size)
+    return Mesh(device_grid, axis_names=("fsdp", "ep"))
+
+
+def _validate_mesh_axes(mesh: _MeshLike) -> tuple[int, int]:
+    if "fsdp" not in mesh.shape or "ep" not in mesh.shape:
+        raise ValueError(
+            f"Expected mesh with axes ('fsdp', 'ep'), got axis_names={mesh.axis_names!r}"
+        )
+    return int(mesh.shape["fsdp"]), int(mesh.shape["ep"])
+
+
+def get_param_sharding(params: nnx.State, mesh: _MeshLike) -> Any:
+    """Build a PyTree of :class:`NamedSharding` matching LUMEN's FSDP + EP rules.
+
+    Rules:
+    - 3D routed MoE expert weights ``(E, d_in, d_out)`` whose path contains
+      ``w_gate``, ``w_up``, or ``w_down``: shard axis ``0`` on ``"ep"`` (if
+      ``E % ep == 0``) and the largest divisible remaining axis on ``"fsdp"``.
+    - 2D weights (``ndim == 2``): shard the largest divisible axis on ``"fsdp"``
+      (or replicate if neither axis is divisible).
+    - 1D/0D/other weights (norms, 3D depthwise convs, 4D vision convs):
+      replicated ``PartitionSpec()``.
+    """
+    fsdp_size, ep_size = _validate_mesh_axes(mesh)
+    replicated = NamedSharding(mesh, PartitionSpec())
+
+    def _shard_leaf(path: tuple[Any, ...], leaf: Any) -> NamedSharding:
+        if not (hasattr(leaf, "ndim") and hasattr(leaf, "shape")):
+            return replicated
+        shape: tuple[int, ...] = tuple(int(dim) for dim in leaf.shape)
+        ndim = int(leaf.ndim)
+        key_str = "/".join(str(p) for p in path).lower()
+
+        if ndim == 3 and any(name in key_str for name in _MOE_EXPERT_WEIGHT_NAMES):
+            ep_axis: str | None = "ep" if shape[0] % ep_size == 0 else None
+            divisible = [ax for ax in (1, 2) if shape[ax] % fsdp_size == 0]
+            fsdp_axis = max(divisible, key=lambda ax: shape[ax]) if divisible else None
+            axes: list[str | None] = [ep_axis, None, None]
+            if fsdp_axis is not None:
+                axes[fsdp_axis] = "fsdp"
+            if all(a is None for a in axes):
+                return replicated
+            return NamedSharding(mesh, PartitionSpec(*axes))
+
+        if ndim == 2:
+            divisible = [ax for ax in (0, 1) if shape[ax] % fsdp_size == 0]
+            if not divisible:
+                return replicated
+            fsdp_axis = max(divisible, key=lambda ax: shape[ax])
+            spec = PartitionSpec("fsdp", None) if fsdp_axis == 0 else PartitionSpec(None, "fsdp")
+            return NamedSharding(mesh, spec)
+
+        return replicated
+
+    return jax.tree_util.tree_map_with_path(_shard_leaf, params)
+
+
+def _spec_compatible_with_shape(
+    spec: PartitionSpec,
+    shape: tuple[int, ...],
+    mesh: _MeshLike,
+) -> bool:
+    if len(spec) > len(shape):
+        return False
+    for ax_idx, axis_entry in enumerate(spec):
+        if axis_entry is None:
+            continue
+        if isinstance(axis_entry, tuple):
+            denom = 1
+            for sub_axis in axis_entry:
+                denom *= int(mesh.shape[sub_axis])
+        else:
+            denom = int(mesh.shape[axis_entry])
+        if shape[ax_idx] % denom != 0:
+            return False
+    return True
+
+
+def get_opt_state_sharding(
+    opt_state: optax.OptState,
+    param_sharding: Any,
+    mesh: _MeshLike,
+) -> Any:
+    """Mirror ``param_sharding`` onto parameter-shaped optimizer state leaves; replicate scalars."""
+    _validate_mesh_axes(mesh)
+    replicated = NamedSharding(mesh, PartitionSpec())
+
+    path_to_sharding: dict[tuple[str, ...], NamedSharding] = {}
+    for path, sharding in jax.tree_util.tree_leaves_with_path(param_sharding):
+        if isinstance(sharding, NamedSharding):
+            path_to_sharding[tuple(str(p) for p in path)] = sharding
+
+    def _shard_opt_leaf(path: tuple[Any, ...], leaf: Any) -> NamedSharding:
+        if not (hasattr(leaf, "ndim") and hasattr(leaf, "shape")):
+            return replicated
+        if int(leaf.ndim) == 0:
+            return replicated
+
+        shape = tuple(int(dim) for dim in leaf.shape)
+        opt_key = tuple(str(p) for p in path)
+        for start in range(len(opt_key)):
+            candidate = path_to_sharding.get(opt_key[start:])
+            if candidate is not None and _spec_compatible_with_shape(candidate.spec, shape, mesh):
+                return candidate
+        return replicated
+
+    return jax.tree_util.tree_map_with_path(_shard_opt_leaf, opt_state)
+
+
+def get_batch_sharding(mesh: _MeshLike, batch_size: int) -> NamedSharding:
+    """Return ``PartitionSpec("fsdp")`` when ``batch_size % fsdp == 0``, else replicated."""
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size must be a positive int, got {batch_size!r}")
+    fsdp_size, _ = _validate_mesh_axes(mesh)
+    spec = PartitionSpec("fsdp") if batch_size % fsdp_size == 0 else PartitionSpec()
+    return NamedSharding(mesh, spec)
+
+
+def shard_pytree(tree: Any, sharding_tree: Any) -> Any:
+    """Place every array leaf of ``tree`` according to ``sharding_tree`` via ``jax.device_put``."""
+    if tree is None:
+        return None
+    return jax.tree.map(jax.device_put, tree, sharding_tree)
+
+
+def make_sharded_train_step(
+    model_def: nnx.GraphDef[LumenModel],
+    cfg: LumenConfig,
+    tx: optax.GradientTransformation,
+    mesh: Mesh,
+    param_sharding: Any,
+    opt_state_sharding: Any,
+    router_bias_sharding: NamedSharding | None,
+    batch_sharding: NamedSharding,
+    *,
+    donate: bool = True,
+) -> Callable[..., tuple[nnx.State, optax.OptState, jax.Array | None, TrainStepMetrics]]:
+    """Create a JIT-compiled SPMD training step with explicit shardings and optional donation."""
+    _validate_mesh_axes(mesh)
+    replicated = NamedSharding(mesh, PartitionSpec())
+    has_moe = cfg.arch_mode != "dense" and cfg.num_layers > 1
+    compiled_cache: dict[
+        tuple[bool, bool, bool, bool, bool],
+        Callable[..., tuple[nnx.State, optax.OptState, jax.Array | None, TrainStepMetrics]],
+    ] = {}
+
+    def _raw_step(
+        params: nnx.State,
+        opt_state: optax.OptState,
+        router_biases: jax.Array | None,
+        input_ids: jax.Array,
+        pos_ids: jax.Array,
+        is_vision: jax.Array,
+        targets: jax.Array,
+        loss_mask: jax.Array,
+        vision_embeds: jax.Array | None,
+        doc_ids: jax.Array | None,
+        images: jax.Array | None,
+        vision_slot_indices: jax.Array | None,
+    ) -> tuple[nnx.State, optax.OptState, jax.Array | None, TrainStepMetrics]:
+        def loss_fn(
+            p: nnx.State,
+        ) -> tuple[jax.Array, tuple[dict[str, jax.Array], jax.Array | None]]:
+            model = nnx.merge(model_def, p)
+            output = model(
+                input_ids,
+                pos_ids,
+                is_vision,
+                router_biases=router_biases,
+                vision_embeds=vision_embeds,
+                doc_ids=doc_ids,
+                images=images,
+                vision_slot_indices=vision_slot_indices,
+            )
+            total_loss, loss_metrics = compute_lumen_loss(
+                output, targets, loss_mask, cfg, doc_ids=doc_ids
+            )
+            return total_loss, (loss_metrics, output.expert_loads)
+
+        (_, (loss_metrics, expert_loads)), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
+        grad_norm = optax.tree.norm(grads)
+
+        updates, candidate_opt_state = tx.update(grads, opt_state, params)
+        candidate_params = optax.apply_updates(params, updates)
+
+        has_vision = jnp.any(is_vision.astype(jnp.bool_))
+        new_params = _freeze_vision_leaves(candidate_params, params, has_vision)
+        new_opt_state = _freeze_vision_leaves(candidate_opt_state, opt_state, has_vision)
+
+        if expert_loads is not None:
+            base_biases = (
+                router_biases
+                if router_biases is not None
+                else jnp.zeros_like(expert_loads, dtype=jnp.float32)
+            )
+            new_router_biases: jax.Array | None = update_router_biases(
+                base_biases,
+                expert_loads,
+                cfg.moe.router_bias_gamma,
+            )
+        else:
+            new_router_biases = router_biases
+
+        metrics = TrainStepMetrics(
+            total_loss=loss_metrics["total_loss"],
+            ce_loss=loss_metrics["ce_loss"],
+            mtp_loss=loss_metrics["mtp_loss"],
+            z_loss=loss_metrics["z_loss"],
+            grad_norm=grad_norm,
+        )
+        return new_params, new_opt_state, new_router_biases, metrics
+
+    def _get_compiled(
+        presence: tuple[bool, bool, bool, bool, bool],
+    ) -> Callable[..., tuple[nnx.State, optax.OptState, jax.Array | None, TrainStepMetrics]]:
+        compiled = compiled_cache.get(presence)
+        if compiled is not None:
+            return compiled
+
+        (
+            has_router_biases,
+            has_vision_embeds,
+            has_doc_ids,
+            has_images,
+            has_vision_slot_indices,
+        ) = presence
+
+        eff_router_sharding = (
+            router_bias_sharding if router_bias_sharding is not None else replicated
+        )
+        in_shardings: tuple[Any, ...] = (
+            param_sharding,
+            opt_state_sharding,
+            eff_router_sharding if has_router_biases else None,
+            batch_sharding,
+            batch_sharding,
+            batch_sharding,
+            batch_sharding,
+            batch_sharding,
+            batch_sharding if has_vision_embeds else None,
+            batch_sharding if has_doc_ids else None,
+            batch_sharding if has_images else None,
+            batch_sharding if has_vision_slot_indices else None,
+        )
+        out_router_sharding = eff_router_sharding if (has_router_biases or has_moe) else None
+        out_shardings: tuple[Any, ...] = (
+            param_sharding,
+            opt_state_sharding,
+            out_router_sharding,
+            replicated,
+        )
+        donate_argnums: tuple[int, ...] = (
+            ((0, 1, 2) if has_router_biases else (0, 1)) if donate else ()
+        )
+
+        compiled = jax.jit(
+            _raw_step,
+            in_shardings=in_shardings,
+            out_shardings=out_shardings,
+            donate_argnums=donate_argnums,
+        )
+        compiled_cache[presence] = compiled
+        return compiled
+
+    def step_fn(
+        params: nnx.State,
+        opt_state: optax.OptState,
+        router_biases: jax.Array | None,
+        input_ids: jax.Array,
+        pos_ids: jax.Array,
+        is_vision: jax.Array,
+        targets: jax.Array,
+        loss_mask: jax.Array,
+        vision_embeds: jax.Array | None = None,
+        doc_ids: jax.Array | None = None,
+        images: jax.Array | None = None,
+        vision_slot_indices: jax.Array | None = None,
+    ) -> tuple[nnx.State, optax.OptState, jax.Array | None, TrainStepMetrics]:
+        presence = (
+            router_biases is not None,
+            vision_embeds is not None,
+            doc_ids is not None,
+            images is not None,
+            vision_slot_indices is not None,
+        )
+        compiled = _get_compiled(presence)
+        return compiled(
+            params,
+            opt_state,
+            router_biases,
+            input_ids,
+            pos_ids,
+            is_vision,
+            targets,
+            loss_mask,
+            vision_embeds,
+            doc_ids,
+            images,
+            vision_slot_indices,
+        )
+
+    return step_fn
