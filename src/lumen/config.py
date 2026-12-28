@@ -9,8 +9,10 @@ from typing import Any, Literal, cast
 import yaml
 
 ArchitectureMode = Literal["hybrid_moe", "dense", "gqa_moe"]
+KernelBackend = Literal["auto", "portable", "pallas"]
 
 _VALID_MODES: frozenset[str] = frozenset({"hybrid_moe", "dense", "gqa_moe"})
+_VALID_KERNEL_BACKENDS: frozenset[str] = frozenset({"auto", "portable", "pallas"})
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,7 @@ class DeltaNetConfig:
     num_heads: int = 8
     chunk_size: int = 64
     conv_kernel_size: int = 4
+    kernel_backend: KernelBackend = "auto"
 
     def __post_init__(self) -> None:
         self.validate()
@@ -104,6 +107,11 @@ class DeltaNetConfig:
             raise ValueError(
                 f"deltanet.conv_kernel_size must be positive, got {self.conv_kernel_size}"
             )
+        if self.kernel_backend not in _VALID_KERNEL_BACKENDS:
+            raise ValueError(
+                f"deltanet.kernel_backend must be one of {sorted(_VALID_KERNEL_BACKENDS)}, "
+                f"got {self.kernel_backend!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -113,6 +121,7 @@ class AttentionConfig:
     num_heads: int = 8
     num_kv_heads: int = 2
     rope_theta: float = 10000.0
+    attention_backend: KernelBackend = "auto"
 
     def __post_init__(self) -> None:
         self.validate()
@@ -129,6 +138,11 @@ class AttentionConfig:
             )
         if self.rope_theta <= 0.0:
             raise ValueError(f"attention.rope_theta must be positive, got {self.rope_theta}")
+        if self.attention_backend not in _VALID_KERNEL_BACKENDS:
+            raise ValueError(
+                f"attention.attention_backend must be one of {sorted(_VALID_KERNEL_BACKENDS)}, "
+                f"got {self.attention_backend!r}"
+            )
 
 
 @dataclass(frozen=True)

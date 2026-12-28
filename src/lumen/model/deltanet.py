@@ -8,7 +8,8 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
-from lumen.config import LumenConfig
+from lumen.config import KernelBackend, LumenConfig
+from lumen.model.kernels import deltanet_chunked_dispatch
 from lumen.model.norm import RMSNorm
 
 
@@ -288,6 +289,7 @@ class GatedDeltaNet(nnx.Module):
         self.head_dim = self.d_model // self.num_heads
         self.chunk_size = cfg.deltanet.chunk_size
         self.conv_kernel_size = cfg.deltanet.conv_kernel_size
+        self.kernel_backend: KernelBackend = cfg.deltanet.kernel_backend
 
         self.q_proj = nnx.Linear(self.d_model, self.d_model, use_bias=False, rngs=rngs)
         self.k_proj = nnx.Linear(self.d_model, self.d_model, use_bias=False, rngs=rngs)
@@ -333,7 +335,7 @@ class GatedDeltaNet(nnx.Module):
         alpha = jax.nn.sigmoid(self.a_proj(x).astype(jnp.float32))
         beta = jax.nn.sigmoid(self.b_proj(x).astype(jnp.float32))
 
-        out = gated_deltanet_chunked(
+        out = deltanet_chunked_dispatch(
             q,
             k,
             v,
@@ -341,6 +343,7 @@ class GatedDeltaNet(nnx.Module):
             beta,
             chunk_size=self.chunk_size,
             doc_ids=doc_ids,
+            backend=self.kernel_backend,
         )
         out = self.out_norm(out.reshape(b, t, self.d_model))
         gate = jax.nn.silu(self.g_proj(x).astype(jnp.float32))
