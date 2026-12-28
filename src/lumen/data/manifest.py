@@ -32,7 +32,7 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 def normalize_license(license_id: str) -> str:
     """Normalize and validate a shard license identifier against :data:`ALLOWED_LICENSES`."""
     if not isinstance(license_id, str):
-        raise ValueError(f"license must be a string, got {type(license_id).__name__}")
+        raise TypeError(f"license must be a string, got {type(license_id).__name__}")
     norm = license_id.strip().lower()
     if not norm:
         raise ValueError("Shard license must not be empty or missing")
@@ -141,7 +141,7 @@ def _parse_int_field(obj: dict[str, Any], key: str, context: str) -> int:
         raise ValueError(f"Missing required field {key!r} in {context}")
     value = obj[key]
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"Field {key!r} in {context} must be an int, got {value!r}")
+        raise TypeError(f"Field {key!r} in {context} must be an int, got {value!r}")
     return value
 
 
@@ -152,7 +152,7 @@ def _parse_str_field(obj: dict[str, Any], key: str, context: str, *, required: b
         return ""
     value = obj[key]
     if not isinstance(value, str):
-        raise ValueError(f"Field {key!r} in {context} must be a string, got {value!r}")
+        raise TypeError(f"Field {key!r} in {context} must be a string, got {value!r}")
     return value
 
 
@@ -160,7 +160,7 @@ def load_manifest(path: Path) -> DatasetManifest:
     """Load and validate a :class:`DatasetManifest` from a JSON file."""
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
-        raise ValueError(f"Manifest {path} must contain a JSON object")
+        raise TypeError(f"Manifest {path} must contain a JSON object")
 
     dataset_name = _parse_str_field(raw, "dataset_name", "manifest")
     stage = _parse_int_field(raw, "stage", "manifest")
@@ -168,13 +168,13 @@ def load_manifest(path: Path) -> DatasetManifest:
 
     raw_shards = raw.get("shards")
     if not isinstance(raw_shards, list):
-        raise ValueError("Field 'shards' in manifest must be a list")
+        raise TypeError("Field 'shards' in manifest must be a list")
 
     shards: list[ShardSpec] = []
     for idx, entry in enumerate(raw_shards):
         ctx = f"shards[{idx}]"
         if not isinstance(entry, dict):
-            raise ValueError(f"{ctx} must be a JSON object")
+            raise TypeError(f"{ctx} must be a JSON object")
         modality_raw = entry.get("modality", "text")
         if not isinstance(modality_raw, str) or modality_raw not in _VALID_MODALITIES:
             raise ValueError(f"Invalid modality {modality_raw!r} in {ctx}")

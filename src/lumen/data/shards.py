@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
+from typing import Self
 
 import numpy as np
 
@@ -150,7 +151,7 @@ class TextShardReader:
     def close(self) -> None:
         """No-op hook for uniform reader lifecycle management."""
 
-    def __enter__(self) -> TextShardReader:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(
@@ -306,7 +307,7 @@ class MultimodalShardReader:
     def close(self) -> None:
         """No-op hook for uniform reader lifecycle management."""
 
-    def __enter__(self) -> MultimodalShardReader:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(

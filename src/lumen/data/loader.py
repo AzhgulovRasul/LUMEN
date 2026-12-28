@@ -57,7 +57,7 @@ class DataCursor:
                 raise ValueError(f"Missing DataCursor field {key!r}")
             val = d[key]
             if isinstance(val, bool) or not isinstance(val, int):
-                raise ValueError(f"DataCursor.{key} must be an int, got {val!r}")
+                raise TypeError(f"DataCursor.{key} must be an int, got {val!r}")
             return val
 
         return cls(
