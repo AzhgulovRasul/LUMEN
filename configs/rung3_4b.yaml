@@ -1,0 +1,54 @@
+name: lumen-rung3-4b
+arch_mode: hybrid_moe
+vocab_size: 65536
+d_model: 2048
+num_layers: 28
+gqa_interval: 4
+tie_embeddings: false
+max_seq_len: 65536
+
+vision:
+  patch_size: 16
+  merge_size: 2
+  max_tokens: 1024
+  in_channels: 3
+
+moe:
+  num_routed_experts: 36
+  num_shared_text_experts: 1
+  num_shared_vision_experts: 1
+  top_k: 4
+  d_ff_exp: 512
+  d_ff_dense: 4096
+  router_bias_gamma: 0.001
+  z_loss_weight: 0.0001
+
+deltanet:
+  num_heads: 16
+  chunk_size: 128
+  conv_kernel_size: 4
+
+attention:
+  num_heads: 16
+  num_kv_heads: 4
+  rope_theta: 10000.0
+
+mtp:
+  num_steps: 2
+  loss_weight: 0.3
+
+wsd:
+  warmup_steps: 2000
+  stable_steps: 100000
+  decay_steps: 15000
+  min_lr_ratio: 0.1
+
+optimizer:
+  muon_lr: 0.02
+  adamw_lr: 0.0003
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  muon_momentum: 0.95
+  grad_clip_norm: 1.0
+  base_d_model: 512
