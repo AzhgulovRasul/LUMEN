@@ -1,0 +1,8 @@
+backend: hf_hub
+repo_id: your-org/lumen-rd-checkpoints
+repo_type: model
+keep_last_checkpoints: 2
+milestone_steps:
+  - 1000
+  - 2500
+  - 5000

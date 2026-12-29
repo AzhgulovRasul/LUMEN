@@ -1,0 +1,8 @@
+backend: gcs
+bucket: lumen-trc-checkpoints
+prefix: lumen-4b
+keep_last_checkpoints: 3
+milestone_steps:
+  - 10000
+  - 25000
+  - 50000

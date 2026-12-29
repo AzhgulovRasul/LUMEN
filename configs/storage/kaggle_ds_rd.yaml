@@ -1,0 +1,7 @@
+backend: kaggle_dataset
+dataset_slug: your-username/lumen-rd-checkpoints
+keep_last_checkpoints: 2
+milestone_steps:
+  - 1000
+  - 2500
+  - 5000
