@@ -12,8 +12,9 @@ from typing import Any
 import yaml
 
 from lumen.config import load_config
-from lumen.data import DeterministicTextLoader, load_manifest
+from lumen.data import DeterministicMultimodalLoader, DeterministicTextLoader, load_manifest
 from lumen.storage.factory import StorageConfig, build_storage_backend
+from lumen.tokenizer import LumenTokenizer
 from lumen.train.checkpoint import CheckpointConfig
 from lumen.train.logging import (
     CompositeMetricsLogger,
@@ -21,7 +22,7 @@ from lumen.train.logging import (
     MetricsLogger,
     WandbMetricsLogger,
 )
-from lumen.train.runner import RunConfig, TrainingRunner
+from lumen.train.runner import BatchLoader, RunConfig, TrainingRunner
 from lumen.train.sharding import MeshConfig
 
 
@@ -33,6 +34,19 @@ def _load_storage_config(path: Path) -> StorageConfig:
     if "milestone_steps" in kwargs and isinstance(kwargs["milestone_steps"], list):
         kwargs["milestone_steps"] = tuple(int(s) for s in kwargs["milestone_steps"])
     return StorageConfig(**kwargs)
+
+
+def _parse_canvas_hw(raw: str) -> tuple[int, int]:
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 2:
+        raise ValueError(f"--canvas-hw must have format 'H,W', got {raw!r}")
+    try:
+        h, w = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise ValueError(f"--canvas-hw must contain positive ints, got {raw!r}") from exc
+    if h <= 0 or w <= 0:
+        raise ValueError(f"--canvas-hw values must be positive, got ({h}, {w})")
+    return (h, w)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -97,6 +111,54 @@ def _build_parser() -> argparse.ArgumentParser:
         default="lumen-run",
         help="Run name for W&B / telemetry.",
     )
+    parser.add_argument(
+        "--val-manifest",
+        type=Path,
+        default=None,
+        help="Optional validation dataset manifest JSON for periodic val_bpb evaluation.",
+    )
+    parser.add_argument(
+        "--eval-every",
+        type=int,
+        default=0,
+        help="Validation evaluation interval in steps (0 disables eval).",
+    )
+    parser.add_argument(
+        "--eval-steps",
+        type=int,
+        default=4,
+        help="Number of validation batches per evaluation.",
+    )
+    parser.add_argument(
+        "--tokenizer",
+        type=Path,
+        default=None,
+        help="Path to tokenizer JSON (required when --stage 2).",
+    )
+    parser.add_argument(
+        "--max-images-per-seq",
+        type=int,
+        default=2,
+        help="Maximum images per packed sequence for Stage 2 multimodal training.",
+    )
+    parser.add_argument(
+        "--canvas-hw",
+        type=str,
+        default="256,256",
+        help="Image canvas height,width for Stage 2 multimodal training (e.g. '256,256').",
+    )
+    parser.add_argument(
+        "--init-from-checkpoint",
+        type=Path,
+        default=None,
+        help="Local checkpoint directory to warm-start weights when no resume checkpoint exists.",
+    )
+    parser.add_argument(
+        "--init-from-step",
+        type=int,
+        default=None,
+        help="Optional specific step within --init-from-checkpoint.",
+    )
     return parser
 
 
@@ -106,6 +168,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     cfg = load_config(args.config)
     manifest = load_manifest(args.manifest)
+    val_manifest = load_manifest(args.val_manifest) if args.val_manifest is not None else None
+    canvas_hw = _parse_canvas_hw(args.canvas_hw)
     storage_cfg = _load_storage_config(args.storage_config)
     storage = build_storage_backend(storage_cfg)
 
@@ -125,6 +189,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         work_dir=work_dir,
         wandb_project=args.wandb_project,
         run_name=args.run_name,
+        eval_every=args.eval_every,
+        eval_steps=args.eval_steps,
+        init_from_checkpoint=args.init_from_checkpoint,
+        init_from_step=args.init_from_step,
     )
     mesh_cfg = MeshConfig(fsdp=args.fsdp, ep=args.ep)
     ckpt_cfg = CheckpointConfig(
@@ -135,13 +203,55 @@ def main(argv: Sequence[str] | None = None) -> int:
         async_remote_upload=True,
     )
 
-    loader = DeterministicTextLoader(
-        manifest=manifest,
-        storage=storage,
-        cache_dir=work_dir / "shard_cache",
-        batch_size=run_cfg.batch_size,
-        seq_len=run_cfg.seq_len,
-    )
+    loader: BatchLoader
+    eval_loader: BatchLoader | None = None
+    if run_cfg.stage == 2:
+        if args.tokenizer is None:
+            raise ValueError("--tokenizer is required when --stage == 2")
+        tok = LumenTokenizer.from_file(args.tokenizer)
+        img_placeholder_id = tok.special_token_id("<|img_start|>")
+        img_row_break_id = tok.special_token_id("<|img_row_break|>")
+        loader = DeterministicMultimodalLoader(
+            manifest=manifest,
+            storage=storage,
+            cache_dir=work_dir / "shard_cache",
+            batch_size=run_cfg.batch_size,
+            seq_len=run_cfg.seq_len,
+            img_placeholder_id=img_placeholder_id,
+            img_row_break_id=img_row_break_id,
+            vision_cfg=cfg.vision,
+            max_images_per_seq=args.max_images_per_seq,
+            canvas_hw=canvas_hw,
+        )
+        if val_manifest is not None:
+            eval_loader = DeterministicMultimodalLoader(
+                manifest=val_manifest,
+                storage=storage,
+                cache_dir=work_dir / "val_shard_cache",
+                batch_size=run_cfg.batch_size,
+                seq_len=run_cfg.seq_len,
+                img_placeholder_id=img_placeholder_id,
+                img_row_break_id=img_row_break_id,
+                vision_cfg=cfg.vision,
+                max_images_per_seq=args.max_images_per_seq,
+                canvas_hw=canvas_hw,
+            )
+    else:
+        loader = DeterministicTextLoader(
+            manifest=manifest,
+            storage=storage,
+            cache_dir=work_dir / "shard_cache",
+            batch_size=run_cfg.batch_size,
+            seq_len=run_cfg.seq_len,
+        )
+        if val_manifest is not None:
+            eval_loader = DeterministicTextLoader(
+                manifest=val_manifest,
+                storage=storage,
+                cache_dir=work_dir / "val_shard_cache",
+                batch_size=run_cfg.batch_size,
+                seq_len=run_cfg.seq_len,
+            )
 
     sinks: list[MetricsLogger] = [
         JSONLMetricsLogger(
@@ -168,6 +278,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         storage=storage,
         loader=loader,
         logger=logger,
+        eval_loader=eval_loader,
     )
 
     def _handle_stop(signum: int, frame: Any) -> None:

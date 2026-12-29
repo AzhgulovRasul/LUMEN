@@ -13,15 +13,17 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import nnx
-from jax.sharding import NamedSharding, PartitionSpec
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
+from lumen.analysis.flops import estimate_step_flops
 from lumen.config import LumenConfig
 from lumen.data.loader import DataCursor, PackedBatch
-from lumen.model.lumen import LumenModel
+from lumen.model.lumen import LumenModel, compute_lumen_loss
 from lumen.storage.base import StorageBackend
 from lumen.train.checkpoint import CheckpointConfig, CheckpointPayload, LumenCheckpointer
 from lumen.train.logging import MetricsLogger, compute_bpb
 from lumen.train.optimizer import build_optimizer
+from lumen.train.schedule import build_wsd_schedule
 from lumen.train.sharding import (
     MeshConfig,
     create_device_mesh,
@@ -61,6 +63,10 @@ class RunConfig:
     work_dir: Path = Path("work")
     wandb_project: str | None = None
     run_name: str = "lumen-run"
+    eval_every: int = 0
+    eval_steps: int = 4
+    init_from_checkpoint: Path | None = None
+    init_from_step: int | None = None
 
     def __post_init__(self) -> None:
         if self.max_steps < 0:
@@ -77,6 +83,14 @@ class RunConfig:
             raise ValueError(f"checkpoint_every must be positive, got {self.checkpoint_every}")
         if self.max_wall_time_s <= 0.0:
             raise ValueError(f"max_wall_time_s must be positive, got {self.max_wall_time_s}")
+        if self.eval_every < 0:
+            raise ValueError(f"eval_every must be non-negative, got {self.eval_every}")
+        if self.eval_steps < 1:
+            raise ValueError(f"eval_steps must be positive, got {self.eval_steps}")
+        if self.init_from_step is not None and self.init_from_step < 0:
+            raise ValueError(
+                f"init_from_step must be non-negative, got {self.init_from_step}"
+            )
 
 
 @dataclass(frozen=True)
@@ -89,6 +103,101 @@ class RunResult:
     final_bpb: float | None
     stopped_reason: StoppedReason
     last_checkpoint_step: int | None
+
+
+def _make_sharded_eval_step(
+    model_def: nnx.GraphDef[LumenModel],
+    cfg: LumenConfig,
+    mesh: Mesh,
+    param_sharding: Any,
+    router_bias_sharding: NamedSharding | None,
+    batch_sharding: NamedSharding,
+) -> Callable[..., jax.Array]:
+    """Create a JIT-compiled forward-only masked CE eval step supporting text and multimodal."""
+    replicated = NamedSharding(mesh, PartitionSpec())
+    compiled_cache: dict[tuple[bool, bool, bool, bool], Callable[..., jax.Array]] = {}
+
+    def _raw_eval(
+        params: nnx.State,
+        router_biases: jax.Array | None,
+        input_ids: jax.Array,
+        pos_ids: jax.Array,
+        is_vision: jax.Array,
+        targets: jax.Array,
+        loss_mask: jax.Array,
+        doc_ids: jax.Array | None,
+        images: jax.Array | None,
+        vision_slot_indices: jax.Array | None,
+    ) -> jax.Array:
+        model = nnx.merge(model_def, params)
+        output = model(
+            input_ids,
+            pos_ids,
+            is_vision,
+            router_biases=router_biases,
+            doc_ids=doc_ids,
+            images=images,
+            vision_slot_indices=vision_slot_indices,
+        )
+        _, loss_metrics = compute_lumen_loss(output, targets, loss_mask, cfg, doc_ids=doc_ids)
+        return loss_metrics["ce_loss"]
+
+    def eval_step_fn(
+        params: nnx.State,
+        router_biases: jax.Array | None,
+        input_ids: jax.Array,
+        pos_ids: jax.Array,
+        is_vision: jax.Array,
+        targets: jax.Array,
+        loss_mask: jax.Array,
+        doc_ids: jax.Array | None = None,
+        images: jax.Array | None = None,
+        vision_slot_indices: jax.Array | None = None,
+    ) -> jax.Array:
+        presence = (
+            router_biases is not None,
+            doc_ids is not None,
+            images is not None,
+            vision_slot_indices is not None,
+        )
+        compiled = compiled_cache.get(presence)
+        if compiled is None:
+            has_biases, has_doc_ids, has_images, has_slots = presence
+            eff_router_sharding = (
+                router_bias_sharding if router_bias_sharding is not None else replicated
+            )
+            in_shardings: tuple[Any, ...] = (
+                param_sharding,
+                eff_router_sharding if has_biases else None,
+                batch_sharding,
+                batch_sharding,
+                batch_sharding,
+                batch_sharding,
+                batch_sharding,
+                batch_sharding if has_doc_ids else None,
+                batch_sharding if has_images else None,
+                batch_sharding if has_slots else None,
+            )
+            compiled = jax.jit(
+                _raw_eval,
+                in_shardings=in_shardings,
+                out_shardings=replicated,
+            )
+            compiled_cache[presence] = compiled
+        return compiled(
+            params,
+            router_biases,
+            input_ids,
+            pos_ids,
+            is_vision,
+            targets,
+            loss_mask,
+            doc_ids,
+            images,
+            vision_slot_indices,
+        )
+
+    return eval_step_fn
 
 
 class TrainingRunner:
@@ -104,6 +213,7 @@ class TrainingRunner:
         loader: BatchLoader,
         logger: MetricsLogger,
         *,
+        eval_loader: BatchLoader | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
         devices: Sequence[Any] | None = None,
     ) -> None:
@@ -114,6 +224,7 @@ class TrainingRunner:
         self.storage = storage
         self.loader = loader
         self.logger = logger
+        self.eval_loader = eval_loader
         self._clock_fn = clock_fn
         self._devices = devices
         self._stop_event = threading.Event()
@@ -152,6 +263,7 @@ class TrainingRunner:
 
         checkpointer = LumenCheckpointer(self.cfg, self.ckpt_cfg, storage=self.storage)
         try:
+            resumed_from_active = False
             if self.run_cfg.resume:
                 latest = checkpointer.latest_step(check_remote=True)
                 if latest is not None:
@@ -173,6 +285,31 @@ class TrainingRunner:
                     final_loss = float(last_metrics.get("total_loss", 0.0))
                     final_bpb = last_metrics.get("bpb")
                     self.loader.set_cursor(restored.cursor)
+                    resumed_from_active = True
+
+            if not resumed_from_active and self.run_cfg.init_from_checkpoint is not None:
+                init_ckpt_cfg = CheckpointConfig(
+                    local_dir=Path(self.run_cfg.init_from_checkpoint),
+                    remote_prefix="checkpoints",
+                    keep_last=1,
+                    milestone_steps=(),
+                    async_remote_upload=False,
+                )
+                init_checkpointer = LumenCheckpointer(self.cfg, init_ckpt_cfg, storage=None)
+                try:
+                    restored_init = init_checkpointer.restore(
+                        template_params=params,
+                        template_opt_state=None,
+                        template_router_biases=router_biases,
+                        step=self.run_cfg.init_from_step,
+                        restore_opt_state=False,
+                        allow_config_mismatch=True,
+                    )
+                finally:
+                    init_checkpointer.close()
+                params = restored_init.params
+                router_biases = restored_init.router_biases
+                self.loader.set_cursor(DataCursor(0, 0))
 
             start_step = step
             param_sharding = get_param_sharding(params, mesh)
@@ -198,6 +335,22 @@ class TrainingRunner:
                 batch_sharding=batch_sharding,
                 donate=True,
             )
+            eval_step_fn = (
+                _make_sharded_eval_step(
+                    model_def=model_def,
+                    cfg=self.cfg,
+                    mesh=mesh,
+                    param_sharding=param_sharding,
+                    router_bias_sharding=router_bias_sharding,
+                    batch_sharding=batch_sharding,
+                )
+                if self.eval_loader is not None and self.run_cfg.eval_every > 0
+                else None
+            )
+            step_flops = estimate_step_flops(
+                self.cfg, self.run_cfg.batch_size, self.run_cfg.seq_len
+            )
+            wsd_lr_scale = build_wsd_schedule(self.cfg.wsd, 1.0)
 
             stopped_reason: StoppedReason = "completed"
             session_tokens = 0
@@ -206,7 +359,8 @@ class TrainingRunner:
                 if self._stop_event.is_set():
                     stopped_reason = "signal"
                     break
-                if self._clock_fn() - start_t >= self.run_cfg.max_wall_time_s:
+                step_clock_t = self._clock_fn()
+                if step_clock_t - start_t >= self.run_cfg.max_wall_time_s:
                     stopped_reason = "soft_timeout"
                     break
 
@@ -271,12 +425,82 @@ class TrainingRunner:
                     "grad_norm": grad_norm_val,
                     "tokens_seen": float(tokens_seen),
                     "tok_per_s": session_tokens / perf_elapsed,
+                    "cumulative_flops": float(step * step_flops),
+                    "elapsed_s": float(step_clock_t - start_t),
+                    "lr_scale": float(np.asarray(wsd_lr_scale(step))),
                 }
                 if bpb_val is not None:
                     log_dict["bpb"] = bpb_val
+
+                should_eval = (
+                    self.eval_loader is not None
+                    and eval_step_fn is not None
+                    and self.run_cfg.eval_every > 0
+                    and (step % self.run_cfg.eval_every == 0 or step == self.run_cfg.max_steps)
+                )
+                if should_eval and self.eval_loader is not None and eval_step_fn is not None:
+                    self.eval_loader.set_cursor(DataCursor(0, 0))
+                    weighted_nll = 0.0
+                    total_ce_weight = 0.0
+                    total_loss_tokens = 0
+                    total_utf8_bytes = 0
+                    for _ in range(self.run_cfg.eval_steps):
+                        eb = self.eval_loader.next_batch()
+                        e_input_ids = jax.device_put(jnp.asarray(eb.input_ids), batch_sharding)
+                        e_pos_ids = jax.device_put(jnp.asarray(eb.pos_ids), batch_sharding)
+                        e_is_vision = jax.device_put(jnp.asarray(eb.is_vision), batch_sharding)
+                        e_targets = jax.device_put(jnp.asarray(eb.targets), batch_sharding)
+                        e_loss_mask = jax.device_put(jnp.asarray(eb.loss_mask), batch_sharding)
+                        e_doc_ids = jax.device_put(jnp.asarray(eb.doc_ids), batch_sharding)
+                        e_images = (
+                            jax.device_put(jnp.asarray(eb.images), batch_sharding)
+                            if eb.images is not None
+                            else None
+                        )
+                        e_slots = (
+                            jax.device_put(
+                                jnp.asarray(eb.vision_slot_indices), batch_sharding
+                            )
+                            if eb.vision_slot_indices is not None
+                            else None
+                        )
+                        e_ce = float(
+                            np.asarray(
+                                eval_step_fn(
+                                    params,
+                                    router_biases,
+                                    e_input_ids,
+                                    e_pos_ids,
+                                    e_is_vision,
+                                    e_targets,
+                                    e_loss_mask,
+                                    doc_ids=e_doc_ids,
+                                    images=e_images,
+                                    vision_slot_indices=e_slots,
+                                )
+                            )
+                        )
+                        ce_mask_np = eb.loss_mask[:, 1:].astype(np.float32) * (
+                            eb.doc_ids[:, 1:] == eb.doc_ids[:, :-1]
+                        ).astype(np.float32)
+                        ce_weight = float(np.sum(ce_mask_np))
+                        weighted_nll += e_ce * ce_weight
+                        total_ce_weight += ce_weight
+                        total_loss_tokens += int(np.sum(eb.loss_mask > 0.0))
+                        total_utf8_bytes += int(eb.num_utf8_bytes)
+
+                    val_loss = weighted_nll / total_ce_weight if total_ce_weight > 0.0 else 0.0
+                    val_bpb = compute_bpb(val_loss, total_loss_tokens, total_utf8_bytes)
+                    log_dict["val_loss"] = val_loss
+                    log_dict["val_bpb"] = val_bpb
+
                 last_metrics = log_dict
 
-                if step % self.run_cfg.log_every == 0 or step == self.run_cfg.max_steps:
+                if (
+                    should_eval
+                    or step % self.run_cfg.log_every == 0
+                    or step == self.run_cfg.max_steps
+                ):
                     self.logger.log(step, log_dict)
                     self.logger.flush()
 
