@@ -139,13 +139,14 @@ def verify_jax_torch_parity(
         images=jnp.asarray(images_np, dtype=jax_images_dtype),
         vision_slot_indices=jnp.asarray(mm_slots_np, dtype=jnp.int32),
     )
+    torch_images_dtype = torch.bfloat16 if dtype == "bfloat16" else torch.float32
     with torch.no_grad():
         pt_mm_out = torch_model(
             input_ids=torch.from_numpy(input_ids_np).to(torch.long),
             pos_ids=torch.from_numpy(mm_pos_np).to(torch.long),
             is_vision=torch.from_numpy(mm_is_vision_np),
             doc_ids=torch.from_numpy(doc_ids_np).to(torch.long),
-            images=torch.from_numpy(images_np),
+            images=torch.from_numpy(images_np).to(torch_images_dtype),
             vision_slot_indices=torch.from_numpy(mm_slots_np).to(torch.long),
             return_mtp_logits=return_mtp,
         )

@@ -11,7 +11,7 @@ from typing import Any
 
 from lumen.eval.base import EvalTaskResult, LumenTorchEvaluator
 
-_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_NUMBER_RE = re.compile(r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 
 
 @dataclass(frozen=True)
@@ -79,8 +79,14 @@ def _extract_args(request: Any) -> tuple[Any, ...]:
 
 
 def _extract_last_number(text: str) -> str | None:
-    matches = _NUMBER_RE.findall(text)
-    return matches[-1] if matches else None
+    if "####" in text:
+        after_marker = text.split("####")[-1].replace("$", "").strip()
+        marker_matches = _NUMBER_RE.findall(after_marker)
+        if marker_matches:
+            return marker_matches[0].replace(",", "")
+    cleaned = text.replace("$", "")
+    matches = _NUMBER_RE.findall(cleaned)
+    return matches[-1].replace(",", "") if matches else None
 
 
 def build_lm_eval_cli_command(

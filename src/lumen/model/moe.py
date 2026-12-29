@@ -54,9 +54,14 @@ class ModalityAwareMoE(nnx.Module):
         self.top_k = moe_cfg.top_k
         self.d_ff_exp = d_ff_exp
         self.z_loss_weight = moe_cfg.z_loss_weight
+        self.unified_router = moe_cfg.unified_router
 
         self.router_text = nnx.Linear(d, num_routed, use_bias=False, rngs=rngs)
-        self.router_vision = nnx.Linear(d, num_routed, use_bias=False, rngs=rngs)
+        self.router_vision: nnx.Linear | None = (
+            None
+            if moe_cfg.unified_router
+            else nnx.Linear(d, num_routed, use_bias=False, rngs=rngs)
+        )
 
         d_shared_text = moe_cfg.num_shared_text_experts * d_ff_exp
         d_shared_vision = moe_cfg.num_shared_vision_experts * d_ff_exp
@@ -83,7 +88,11 @@ class ModalityAwareMoE(nnx.Module):
         is_vis_mask = is_vision.astype(jnp.bool_)[..., None]
 
         # Static XLA-safe modality-specific routing
-        logits = jnp.where(is_vis_mask, self.router_vision(x), self.router_text(x))
+        logits = (
+            self.router_text(x)
+            if self.router_vision is None
+            else jnp.where(is_vis_mask, self.router_vision(x), self.router_text(x))
+        )
         logits_f32 = logits.astype(jnp.float32)
 
         z_loss = jnp.asarray(self.z_loss_weight, dtype=jnp.float32) * jnp.mean(
@@ -121,10 +130,10 @@ class ModalityAwareMoE(nnx.Module):
         shared_text_out = (
             self.shared_text(x) if self.shared_text is not None else jnp.zeros_like(x)
         )
-        shared_vision_out = (
-            self.shared_vision(x) if self.shared_vision is not None else jnp.zeros_like(x)
-        )
-        shared_out = jnp.where(is_vis_mask, shared_vision_out, shared_text_out)
+        if self.shared_vision is not None:
+            shared_out = jnp.where(is_vis_mask, self.shared_vision(x), shared_text_out)
+        else:
+            shared_out = shared_text_out
 
         hidden = routed_out + shared_out
         return MoEOutput(hidden=hidden, expert_loads=expert_loads, z_loss=z_loss)

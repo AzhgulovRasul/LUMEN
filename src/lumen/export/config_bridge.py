@@ -38,6 +38,7 @@ def lumen_config_to_hf_config(cfg: LumenConfig) -> LumenHFConfig:
         moe_d_ff_exp=cfg.moe.d_ff_exp,
         moe_d_ff_dense=cfg.moe.d_ff_dense,
         moe_z_loss_weight=cfg.moe.z_loss_weight,
+        moe_unified_router=cfg.moe.unified_router,
         deltanet_num_heads=cfg.deltanet.num_heads,
         deltanet_chunk_size=cfg.deltanet.chunk_size,
         deltanet_conv_kernel_size=cfg.deltanet.conv_kernel_size,
@@ -74,6 +75,7 @@ def hf_config_to_lumen_config(hf_cfg: LumenHFConfig) -> LumenConfig:
             d_ff_exp=int(hf_cfg.moe_d_ff_exp),
             d_ff_dense=int(hf_cfg.moe_d_ff_dense),
             z_loss_weight=float(hf_cfg.moe_z_loss_weight),
+            unified_router=bool(hf_cfg.moe_unified_router),
         ),
         deltanet=DeltaNetConfig(
             num_heads=int(hf_cfg.deltanet_num_heads),

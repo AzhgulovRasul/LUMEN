@@ -50,6 +50,7 @@ class MoEConfig:
     d_ff_dense: int = 1024
     router_bias_gamma: float = 1e-3
     z_loss_weight: float = 1e-4
+    unified_router: bool = False
 
     def __post_init__(self) -> None:
         self.validate()
@@ -197,6 +198,7 @@ class OptimizerConfig:
     muon_momentum: float = 0.95
     grad_clip_norm: float = 1.0
     base_d_model: int = 512
+    use_muon: bool = True
 
     def __post_init__(self) -> None:
         self.validate()
@@ -408,8 +410,14 @@ def count_parameters(cfg: LumenConfig) -> ParamReport:
     n_total_exp = (
         n_routed + cfg.moe.num_shared_text_experts + cfg.moe.num_shared_vision_experts
     )
-    moe_total = n_total_exp * _swiglu_params(d, cfg.moe.d_ff_exp) + 2 * d * n_routed
-    moe_active = (cfg.moe.top_k + 1) * _swiglu_params(d, cfg.moe.d_ff_exp) + d * n_routed
+    n_routers = 1 if cfg.moe.unified_router else 2
+    n_active_shared = max(
+        cfg.moe.num_shared_text_experts, cfg.moe.num_shared_vision_experts
+    )
+    moe_total = n_total_exp * _swiglu_params(d, cfg.moe.d_ff_exp) + n_routers * d * n_routed
+    moe_active = (
+        (cfg.moe.top_k + n_active_shared) * _swiglu_params(d, cfg.moe.d_ff_exp) + d * n_routed
+    )
 
     backbone_total = 0
     backbone_active = 0

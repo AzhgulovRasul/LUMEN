@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -26,13 +27,21 @@ def _default_runner(cmd: list[str]) -> str:
     return proc.stdout
 
 
+_SLUG_PART_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
 def _validate_dataset_slug(dataset_slug: str) -> str:
     parts = dataset_slug.strip().split("/")
-    if len(parts) != 2 or not all(p.strip() for p in parts):
+    if len(parts) != 2:
         raise ValueError(
             f"dataset_slug must be in 'owner/dataset' format, got {dataset_slug!r}"
         )
-    return f"{parts[0].strip()}/{parts[1].strip()}"
+    owner, dataset = parts[0].strip(), parts[1].strip()
+    if not (_SLUG_PART_RE.fullmatch(owner) and _SLUG_PART_RE.fullmatch(dataset)):
+        raise ValueError(
+            f"dataset_slug segments must match [A-Za-z0-9][A-Za-z0-9_-]*, got {dataset_slug!r}"
+        )
+    return f"{owner}/{dataset}"
 
 
 class KaggleDatasetStorage:

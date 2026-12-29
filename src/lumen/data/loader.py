@@ -476,18 +476,18 @@ class DeterministicMultimodalLoader:
                 for r in range(gh):
                     for c in range(gw):
                         tokens.append(self.img_placeholder_id)
-                        pos_list.append((r, c))
+                        pos_list.append((text_pos + r, text_pos + c))
                         is_vis_list.append(True)
                         mask_list.append(0.0)
                         slot_list.append(slot_base + r * self._grid_w + c)
 
                     tokens.append(self.img_row_break_id)
-                    pos_list.append((text_pos, text_pos))
+                    pos_list.append((text_pos + r, text_pos + gw))
                     is_vis_list.append(False)
                     mask_list.append(0.0)
                     slot_list.append(0)
-                    text_pos += 1
 
+                text_pos += max(gh, gw)
                 img_ptr += 1
             else:
                 tokens.append(tok)

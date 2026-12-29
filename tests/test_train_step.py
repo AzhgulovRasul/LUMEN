@@ -160,7 +160,7 @@ def test_muon_aspect_ratio_scaling_flax_convention() -> None:
 
 
 def test_partition_muon_adamw_tied_and_untied() -> None:
-    adamw_decay_keywords = ("lm_head", "router", "conv", "vision")
+    adamw_decay_keywords = ("lm_head", "router", "conv", "vision_stem")
     adamw_no_decay_keywords = ("embed", "norm")
     expected_muon_keywords = (
         "q_proj",
@@ -171,6 +171,7 @@ def test_partition_muon_adamw_tied_and_untied() -> None:
         "a_proj",
         "b_proj",
         "shared_text",
+        "shared_vision",
     )
 
     for tied in (True, False):
@@ -225,9 +226,9 @@ def test_partition_muon_adamw_tied_and_untied() -> None:
         assert any("embed" in p for p in adamw_no_decay_paths)
         assert any("norm" in p for p in adamw_no_decay_paths)
 
-        # Ensure router and vision are routed to adamw_decay
+        # Ensure router and vision_stem are routed to adamw_decay
         assert any("router" in p for p in adamw_decay_paths)
-        assert any("vision" in p for p in adamw_decay_paths)
+        assert any("vision_stem" in p for p in adamw_decay_paths)
 
         # Ensure untied lm_head is explicitly routed to adamw_decay when tie_embeddings=False
         if not tied:

@@ -14,7 +14,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import nn
-from transformers import PreTrainedModel
+from transformers import GenerationMixin, PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from .configuration_lumen import LumenHFConfig
@@ -147,6 +147,9 @@ class LumenCache:
     def advance(self, num_tokens: int) -> None:
         self.seen_tokens += num_tokens
 
+    def get_seq_length(self) -> int:
+        return self.seen_tokens
+
 
 class LumenNativeVisionStem(nn.Module):
     """2-layer Conv2D stem (stride 16x16) + 2x2 pixel-shuffle merger + RMSNorm."""
@@ -209,7 +212,8 @@ class LumenNativeVisionStem(nn.Module):
             )
 
         x = pixels.to(self.conv1.weight.dtype).permute(0, 3, 1, 2).contiguous()
-        x = F.gelu(self.conv1(x), approximate="tanh")
+        c1 = self.conv1(x)
+        x = F.gelu(c1.to(torch.float32), approximate="tanh").to(c1.dtype)
         x = self.conv2(x)
         x = x.permute(0, 2, 3, 1).contiguous()  # (N, H // 16, W // 16, d_model)
 
@@ -461,9 +465,9 @@ class LumenGatedDeltaNet(nn.Module):
             use_cache=use_cache,
         )
 
-        q = F.silu(q_conv_out)
-        k = F.silu(k_conv_out)
-        v = F.silu(v_conv_out)
+        q = F.silu(q_conv_out.to(torch.float32)).to(orig_dtype)
+        k = F.silu(k_conv_out.to(torch.float32)).to(orig_dtype)
+        v = F.silu(v_conv_out.to(torch.float32)).to(orig_dtype)
 
         q = _l2_normalize(q.reshape(b, t, self.num_heads, self.head_dim)).to(orig_dtype)
         k = _l2_normalize(k.reshape(b, t, self.num_heads, self.head_dim)).to(orig_dtype)
@@ -547,7 +551,8 @@ class LumenSwiGLU(nn.Module):
         self.w_down = nn.Linear(d_ff, d_model, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+        gate = self.w_gate(x)
+        return self.w_down(F.silu(gate.to(torch.float32)).to(gate.dtype) * self.w_up(x))
 
 
 class LumenModalityAwareMoE(nn.Module):
@@ -565,9 +570,12 @@ class LumenModalityAwareMoE(nn.Module):
         self.num_routed_experts = num_routed
         self.top_k = config.moe_top_k
         self.d_ff_exp = d_ff_exp
+        self.unified_router = bool(getattr(config, "moe_unified_router", False))
 
         self.router_text = nn.Linear(d, num_routed, bias=False)
-        self.router_vision = nn.Linear(d, num_routed, bias=False)
+        self.router_vision: nn.Linear | None = (
+            None if self.unified_router else nn.Linear(d, num_routed, bias=False)
+        )
 
         d_shared_text = config.moe_num_shared_text_experts * d_ff_exp
         d_shared_vision = config.moe_num_shared_vision_experts * d_ff_exp
@@ -591,12 +599,25 @@ class LumenModalityAwareMoE(nn.Module):
         nn.init.normal_(self.w_up, mean=0.0, std=1.0 / math.sqrt(d))
         nn.init.normal_(self.w_down, mean=0.0, std=1.0 / math.sqrt(d_ff_exp))
 
+    def _apply(self, fn: Any, recurse: bool = True) -> LumenModalityAwareMoE:
+        orig_bias = self.router_bias
+        super()._apply(fn, recurse=recurse)
+        if orig_bias.is_meta:
+            self.router_bias = self.router_bias.to(dtype=torch.float32)
+        else:
+            self.router_bias = orig_bias.to(device=self.router_bias.device, dtype=torch.float32)
+        return self
+
     def forward(self, x: torch.Tensor, is_vision: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
         orig_dtype = x.dtype
         is_vis_mask = is_vision.to(torch.bool).unsqueeze(-1)
 
-        logits = torch.where(is_vis_mask, self.router_vision(x), self.router_text(x))
+        logits = (
+            self.router_text(x)
+            if self.router_vision is None
+            else torch.where(is_vis_mask, self.router_vision(x), self.router_text(x))
+        )
         logits_f32 = logits.to(torch.float32)
 
         scores_raw = torch.sigmoid(logits_f32)
@@ -619,17 +640,17 @@ class LumenModalityAwareMoE(nn.Module):
 
         gate = torch.einsum("nd,edf->nef", x_flat, w_gate)
         up = torch.einsum("nd,edf->nef", x_flat, w_up)
-        expert_hidden = F.silu(gate) * up
+        expert_hidden = F.silu(gate.to(torch.float32)).to(orig_dtype) * up
         expert_out = torch.einsum("nef,efd->ned", expert_hidden, w_down)
         routed_out = torch.einsum("ne,ned->nd", expert_weights, expert_out).reshape(orig_shape)
 
         shared_text_out = (
             self.shared_text(x) if self.shared_text is not None else torch.zeros_like(x)
         )
-        shared_vision_out = (
-            self.shared_vision(x) if self.shared_vision is not None else torch.zeros_like(x)
-        )
-        shared_out = torch.where(is_vis_mask, shared_vision_out, shared_text_out)
+        if self.shared_vision is not None:
+            shared_out = torch.where(is_vis_mask, self.shared_vision(x), shared_text_out)
+        else:
+            shared_out = shared_text_out
         return routed_out + shared_out
 
 
@@ -928,12 +949,16 @@ class LumenBackbone(LumenPreTrainedModel):
         return h, input_embeds, (cache if use_cache else None)
 
 
-class LumenForCausalLM(LumenPreTrainedModel):
+class LumenForCausalLM(LumenPreTrainedModel, GenerationMixin):
     """Standalone HuggingFace CausalLM wrapper for LUMEN."""
 
     def __init__(self, config: LumenHFConfig) -> None:
         super().__init__(config)
-        self._tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
+        self._tied_weights_keys = (
+            {"lm_head.weight": "model.embed_tokens.weight"}
+            if config.tie_word_embeddings
+            else {}
+        )
         if config.mtp_num_steps not in (1, 2):
             raise ValueError(
                 f"LumenForCausalLM supports mtp_num_steps in (1, 2), got {config.mtp_num_steps}"
@@ -944,6 +969,33 @@ class LumenForCausalLM(LumenPreTrainedModel):
             LumenMTPHead(config) if config.mtp_num_steps >= 2 else None
         )
         self.post_init()
+
+    @classmethod
+    def _supports_default_dynamic_cache(cls) -> bool:
+        return False
+
+    def prepare_inputs_for_generation(
+        self,
+        input_ids: torch.Tensor,
+        next_sequence_length: int | None = None,
+        cache: Any = None,
+        attention_mask: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        is_first_iteration: bool | None = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        del next_sequence_length, inputs_embeds, is_first_iteration
+        resolved_cache: LumenCache | None = (
+            cache if cache is not None else kwargs.get("past_key_values")
+        )
+        if resolved_cache is not None and resolved_cache.get_seq_length() > 0:
+            input_ids = input_ids[:, -1:]
+        return {
+            "input_ids": input_ids,
+            "past_key_values": resolved_cache,
+            "attention_mask": attention_mask,
+            "use_cache": kwargs.get("use_cache", True),
+        }
 
     def get_input_embeddings(self) -> nn.Module:
         return self.model.embed_tokens
@@ -977,7 +1029,10 @@ class LumenForCausalLM(LumenPreTrainedModel):
         past_key_values: LumenCache | None = None,
         use_cache: bool = False,
         return_mtp_logits: bool = False,
+        return_dict: bool | None = None,
+        **_kwargs: Any,
     ) -> LumenCausalLMOutput:
+        del return_dict
         b, t = input_ids.shape
         past_len = past_key_values.seen_tokens if past_key_values is not None else 0
         if pos_ids is None:

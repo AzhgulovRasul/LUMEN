@@ -162,7 +162,8 @@ class TrainingRunner:
                         step=latest,
                     )
                     params = restored.params
-                    opt_state = restored.opt_state
+                    if restored.opt_state is not None:
+                        opt_state = restored.opt_state
                     router_biases = restored.router_biases
                     rng_key = restored.rng_key
                     step = restored.step

@@ -42,6 +42,7 @@ class LumenHFConfig(PretrainedConfig):
         moe_d_ff_exp: int = 256,
         moe_d_ff_dense: int = 1024,
         moe_z_loss_weight: float = 1e-4,
+        moe_unified_router: bool = False,
         deltanet_num_heads: int = 8,
         deltanet_chunk_size: int = 64,
         deltanet_conv_kernel_size: int = 4,
@@ -73,6 +74,7 @@ class LumenHFConfig(PretrainedConfig):
         self.moe_d_ff_exp = moe_d_ff_exp
         self.moe_d_ff_dense = moe_d_ff_dense
         self.moe_z_loss_weight = moe_z_loss_weight
+        self.moe_unified_router = moe_unified_router
 
         self.deltanet_num_heads = deltanet_num_heads
         self.deltanet_chunk_size = deltanet_chunk_size
@@ -87,9 +89,10 @@ class LumenHFConfig(PretrainedConfig):
 
         resolved_auto_map = dict(_DEFAULT_AUTO_MAP if auto_map is None else auto_map)
         self.auto_map = resolved_auto_map
-        self.tie_word_embeddings = tie_word_embeddings
 
-        super().__init__(**kwargs)
+        init_kwargs = dict(kwargs)
+        init_kwargs["tie_word_embeddings"] = tie_word_embeddings
+        super().__init__(**init_kwargs)
 
     @property
     def d_model(self) -> int:

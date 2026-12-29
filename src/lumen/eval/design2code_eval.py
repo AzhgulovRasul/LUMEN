@@ -23,7 +23,7 @@ _UNCLOSED_FENCE_RE = re.compile(
     r"```(?:html|htm|svg|jsx|tsx|react|css|xml)?[ \t]*\r?\n(.*)",
     re.DOTALL | re.IGNORECASE,
 )
-_SVG_BLOCK_RE = re.compile(r"<svg\b[^>]*>.*?</svg>", re.DOTALL | re.IGNORECASE)
+_SVG_BLOCK_RE = re.compile(r"<svg\b[^>]*>.*?</svg\s*>", re.DOTALL | re.IGNORECASE)
 _SVG_OPEN_RE = re.compile(r"<svg\b", re.IGNORECASE)
 _SVG_CLOSE_RE = re.compile(r"</svg\s*>", re.IGNORECASE)
 _SELF_CLOSING_SVG_RE = re.compile(r"<svg\b[^>]*/\s*>", re.IGNORECASE)
@@ -120,24 +120,27 @@ def _counter_f1(pred: Counter[str], ref: Counter[str]) -> float:
 
 def _check_svg_valid(pred_html: str, ref_html: str) -> float:
     ref_has_svg = bool(_SVG_OPEN_RE.search(ref_html))
-    pred_open_count = len(_SVG_OPEN_RE.findall(pred_html))
-    pred_self_close_count = len(_SELF_CLOSING_SVG_RE.findall(pred_html))
-    pred_close_count = len(_SVG_CLOSE_RE.findall(pred_html))
-    pred_has_svg = pred_open_count > 0
-
-    if not pred_has_svg:
+    if not _SVG_OPEN_RE.search(pred_html):
         return 0.0 if ref_has_svg else 1.0
 
-    # Unclosed or mismatched <svg> tag counts fail validity.
-    if pred_open_count - pred_self_close_count != pred_close_count:
-        return 0.0
-
-    blocks = _SVG_BLOCK_RE.findall(pred_html)
     self_blocks = _SELF_CLOSING_SVG_RE.findall(pred_html)
-    if not blocks and not self_blocks:
+    for block in self_blocks:
+        try:
+            ET.fromstring(block)
+        except ET.ParseError:
+            return 0.0
+
+    stripped = _SELF_CLOSING_SVG_RE.sub("", pred_html)
+    open_count = len(_SVG_OPEN_RE.findall(stripped))
+    close_count = len(_SVG_CLOSE_RE.findall(stripped))
+    if open_count != close_count:
         return 0.0
 
-    for block in (*blocks, *self_blocks):
+    blocks = _SVG_BLOCK_RE.findall(stripped)
+    if len(blocks) != open_count:
+        return 0.0
+
+    for block in blocks:
         try:
             ET.fromstring(block)
         except ET.ParseError:

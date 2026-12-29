@@ -36,6 +36,32 @@ def compute_config_hash(cfg: LumenConfig) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _extract_model_structure(cfg: LumenConfig) -> dict[str, Any]:
+    """Extract structural model fields that must match across checkpoint restore."""
+    return {
+        "arch_mode": cfg.arch_mode,
+        "vocab_size": int(cfg.vocab_size),
+        "d_model": int(cfg.d_model),
+        "num_layers": int(cfg.num_layers),
+        "gqa_interval": int(cfg.gqa_interval),
+        "tie_embeddings": bool(cfg.tie_embeddings),
+        "vision_in_channels": int(cfg.vision.in_channels),
+        "vision_merge_size": int(cfg.vision.merge_size),
+        "vision_patch_size": int(cfg.vision.patch_size),
+        "moe_num_routed_experts": int(cfg.moe.num_routed_experts),
+        "moe_d_ff_exp": int(cfg.moe.d_ff_exp),
+        "moe_d_ff_dense": int(cfg.moe.d_ff_dense),
+        "moe_unified_router": bool(cfg.moe.unified_router),
+        "moe_num_shared_text_experts": int(cfg.moe.num_shared_text_experts),
+        "moe_num_shared_vision_experts": int(cfg.moe.num_shared_vision_experts),
+        "deltanet_num_heads": int(cfg.deltanet.num_heads),
+        "deltanet_conv_kernel_size": int(cfg.deltanet.conv_kernel_size),
+        "attention_num_heads": int(cfg.attention.num_heads),
+        "attention_num_kv_heads": int(cfg.attention.num_kv_heads),
+        "mtp_num_steps": int(cfg.mtp.num_steps),
+    }
+
+
 @dataclass(frozen=True)
 class CheckpointConfig:
     """Configuration for local Orbax checkpointing and remote StorageBackend sync."""
@@ -62,7 +88,7 @@ class CheckpointPayload:
     """Complete deterministic training state persisted in a checkpoint."""
 
     params: nnx.State
-    opt_state: optax.OptState
+    opt_state: optax.OptState | None
     router_biases: jax.Array | None
     rng_key: jax.Array
     step: int
@@ -195,6 +221,8 @@ class LumenCheckpointer:
             raise RuntimeError("Cannot save using a closed LumenCheckpointer")
         if payload.step < 0:
             raise ValueError(f"payload.step must be non-negative, got {payload.step}")
+        if payload.opt_state is None:
+            raise ValueError("payload.opt_state must not be None when saving a checkpoint")
 
         has_router_biases = payload.router_biases is not None
         biases_to_save = (
@@ -218,6 +246,7 @@ class LumenCheckpointer:
             "stage": int(payload.stage),
             "cursor": payload.cursor.to_dict(),
             "config_hash": self._config_hash,
+            "model_structure": _extract_model_structure(self.cfg),
             "has_router_biases": has_router_biases,
             "is_typed_rng_key": is_typed_rng_key,
             "rng_key_shape": [int(dim) for dim in rng_key_data.shape],
@@ -281,6 +310,9 @@ class LumenCheckpointer:
         template_opt_state: optax.OptState | None,
         template_router_biases: jax.Array | None,
         step: int | None = None,
+        *,
+        restore_opt_state: bool = True,
+        allow_config_mismatch: bool = False,
     ) -> CheckpointPayload:
         """Restore a checkpoint, downloading from ``storage`` if absent locally."""
         if step is None:
@@ -304,9 +336,11 @@ class LumenCheckpointer:
                 self._remote_step_prefix(target_step), local_step_dir
             )
 
+        should_restore_opt = restore_opt_state and template_opt_state is not None
+
         mgr = self._open_manager()
         try:
-            # Restore metadata first so config_hash mismatches fail cleanly before tensor restore.
+            # Restore metadata first so config/structure mismatches fail cleanly before tensor restore.
             meta_bundle = cast(
                 dict[str, Any],
                 mgr.restore(
@@ -316,12 +350,21 @@ class LumenCheckpointer:
             )
             meta = cast(dict[str, Any], meta_bundle["metadata"])
 
-            saved_hash = meta.get("config_hash")
-            if saved_hash != self._config_hash:
-                raise ValueError(
-                    f"Checkpoint config_hash mismatch at step {target_step}: "
-                    f"saved={saved_hash!r}, active={self._config_hash!r}"
-                )
+            if not allow_config_mismatch:
+                saved_hash = meta.get("config_hash")
+                if saved_hash != self._config_hash:
+                    raise ValueError(
+                        f"Checkpoint config_hash mismatch at step {target_step}: "
+                        f"saved={saved_hash!r}, active={self._config_hash!r}"
+                    )
+            else:
+                saved_structure = meta.get("model_structure")
+                expected_structure = _extract_model_structure(self.cfg)
+                if saved_structure is None or saved_structure != expected_structure:
+                    raise ValueError(
+                        f"Checkpoint model_structure mismatch at step {target_step}: "
+                        f"saved={saved_structure!r}, active={expected_structure!r}"
+                    )
 
             has_router_biases = bool(meta["has_router_biases"])
             if has_router_biases:
@@ -339,16 +382,19 @@ class LumenCheckpointer:
             rng_dtype = jnp.dtype(str(meta["rng_key_dtype"]))
             rng_template = jnp.zeros(rng_shape, dtype=rng_dtype)
 
+            composite_kwargs: dict[str, Any] = {
+                "params": ocp.args.StandardRestore(template_params),
+                "router_biases": biases_restore_arg,
+                "rng_key_data": ocp.args.StandardRestore({"value": rng_template}),
+            }
+            if should_restore_opt:
+                composite_kwargs["opt_state"] = ocp.args.StandardRestore(template_opt_state)
+
             restored = cast(
                 dict[str, Any],
                 mgr.restore(
                     target_step,
-                    args=ocp.args.Composite(
-                        params=ocp.args.StandardRestore(template_params),
-                        opt_state=ocp.args.StandardRestore(template_opt_state),
-                        router_biases=biases_restore_arg,
-                        rng_key_data=ocp.args.StandardRestore({"value": rng_template}),
-                    ),
+                    args=ocp.args.Composite(**composite_kwargs),
                 ),
             )
         finally:
@@ -373,7 +419,7 @@ class LumenCheckpointer:
 
         return CheckpointPayload(
             params=cast(nnx.State, restored["params"]),
-            opt_state=cast(optax.OptState, restored["opt_state"]),
+            opt_state=cast(optax.OptState, restored["opt_state"]) if should_restore_opt else None,
             router_biases=restored_biases,
             rng_key=rng_key,
             step=int(meta["step"]),

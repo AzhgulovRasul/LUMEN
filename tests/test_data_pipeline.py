@@ -405,32 +405,32 @@ def test_multimodal_loader_2d_mrope_and_vision_slots(tmp_path: Path) -> None:
     assert not row0_vis[0]
     np.testing.assert_array_equal(row0_pos[0], [0, 0])
 
-    # img_a (1x2 grid in slot 0 of 2x2 canvas)
+    # img_a (1x2 grid in slot 0 of 2x2 canvas, offset by text_pos=1)
     assert row0_vis[1] and row0_vis[2]
     assert row0_mask[1] == 0.0 and row0_mask[2] == 0.0
-    np.testing.assert_array_equal(row0_pos[1], [0, 0])
-    np.testing.assert_array_equal(row0_pos[2], [0, 1])
+    np.testing.assert_array_equal(row0_pos[1], [1, 1])
+    np.testing.assert_array_equal(row0_pos[2], [1, 2])
     assert row0_slots[1] == 0
     assert row0_slots[2] == 1
     assert row0_ids[3] == img_row_break_id
     assert not row0_vis[3]
-    np.testing.assert_array_equal(row0_pos[3], [1, 1])
+    np.testing.assert_array_equal(row0_pos[3], [1, 3])
 
-    # Text token 16
+    # Text token 16 (text_pos = 1 + max(1, 2) = 3)
     assert row0_ids[4] == 16
     assert not row0_vis[4]
-    np.testing.assert_array_equal(row0_pos[4], [2, 2])
+    np.testing.assert_array_equal(row0_pos[4], [3, 3])
 
-    # img_b (2x1 grid in slot 1 of 2x2 canvas, offset = 4)
+    # img_b (2x1 grid in slot 1 of 2x2 canvas, offset = 4, text_pos = 4)
     assert row0_vis[5]
     assert row0_mask[5] == 0.0
-    np.testing.assert_array_equal(row0_pos[5], [0, 0])
+    np.testing.assert_array_equal(row0_pos[5], [4, 4])
     assert row0_slots[5] == 4
     assert row0_ids[6] == img_row_break_id
     assert not row0_vis[6]
     assert row0_vis[7]
     assert row0_mask[7] == 0.0
-    np.testing.assert_array_equal(row0_pos[7], [1, 0])
+    np.testing.assert_array_equal(row0_pos[7], [5, 4])
     assert row0_slots[7] == 6
     assert row0_ids[8] == img_row_break_id
     assert not row0_vis[8]

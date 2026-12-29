@@ -373,6 +373,7 @@ def export_from_orbax_checkpoint(
             template_opt_state=None,
             template_router_biases=template_biases,
             step=step,
+            restore_opt_state=False,
         )
     finally:
         checkpointer.close()

@@ -18,7 +18,7 @@ _ADAMW_PATH_SUBSTRINGS: tuple[str, ...] = (
     "router",
     "norm",
     "conv",
-    "vision",
+    "vision_stem",
 )
 
 
@@ -47,14 +47,15 @@ def newton_schulz_5(g: jax.Array, eps: float = 1e-7) -> jax.Array:
     return x.astype(orig_dtype)
 
 
-def partition_muon_adamw(params: nnx.State) -> Any:
+def partition_muon_adamw(params: nnx.State, *, use_muon: bool = True) -> Any:
     """Partition parameter PyTree leaves into ``'muon'``, ``'adamw_decay'``, and ``'adamw_no_decay'``.
 
-    - ``'muon'``: 2D hidden Linear kernels and 3D routed MoE expert weights ``(E, d_in, d_out)``
-      whose lowercased path does not contain ``embed``, ``lm_head``, ``router``, ``norm``,
-      ``conv``, or ``vision``.
+    - ``'muon'``: when ``use_muon=True``, 2D hidden Linear kernels and 3D routed MoE expert weights
+      ``(E, d_in, d_out)`` whose lowercased path does not contain ``embed``, ``lm_head``,
+      ``router``, ``norm``, ``conv``, or ``vision_stem``.
     - ``'adamw_decay'``: remaining multi-dimensional weights (``ndim >= 2``) excluding ``embed``
-      and ``norm`` (e.g., ``router``, ``conv``, ``vision`` 2D/4D weights, untied ``lm_head``).
+      and ``norm`` (e.g., ``router``, ``conv``, ``vision_stem`` 2D/4D weights, untied ``lm_head``,
+      and all hidden matrices when ``use_muon=False``).
     - ``'adamw_no_decay'``: ``embed`` weights and all 1D/0D parameters (``ndim <= 1``, e.g.,
       ``RMSNorm`` scales).
     """
@@ -63,7 +64,11 @@ def partition_muon_adamw(params: nnx.State) -> Any:
         key_str = "/".join(str(p) for p in path).lower()
         if "embed" in key_str or "norm" in key_str or leaf.ndim <= 1:
             return "adamw_no_decay"
-        if leaf.ndim in (2, 3) and not any(sub in key_str for sub in _ADAMW_PATH_SUBSTRINGS):
+        if (
+            use_muon
+            and leaf.ndim in (2, 3)
+            and not any(sub in key_str for sub in _ADAMW_PATH_SUBSTRINGS)
+        ):
             return "muon"
         return "adamw_decay"
 
@@ -178,7 +183,7 @@ def build_optimizer(cfg: LumenConfig, params: nnx.State) -> optax.GradientTransf
         weight_decay=0.0,
     )
 
-    labels = partition_muon_adamw(params)
+    labels = partition_muon_adamw(params, use_muon=opt_cfg.use_muon)
     return optax.chain(
         optax.clip_by_global_norm(opt_cfg.grad_clip_norm),
         optax.multi_transform(
