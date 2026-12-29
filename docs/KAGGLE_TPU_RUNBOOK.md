@@ -112,6 +112,8 @@ uv run --no-sync python scripts/run_ablation_report.py \
 
 ## (3) Rung 1 (`525M`): Stage 1 → Stage 2 + ветка WSD Decay
 
+> **Примечание (свежая 12-часовая Kaggle-сессия):** флаг `--init-from-checkpoint` читает чекпоинт с **локального диска**. Если Stage 2 или WSD Decay запускаются в новой сессии после сброса `/kaggle/working`, сначала скачайте нужный чекпоинт из HF Hub / Kaggle Datasets в локальную директорию (например, `work/rung1_s1/checkpoints`).
+
 ```bash
 # Stage 1 (текст + код)
 uv run --no-sync python scripts/kaggle_train.py \
@@ -225,6 +227,19 @@ uv run --no-sync python scripts/kaggle_train.py \
 ---
 
 ## (5) Анализ scaling laws и генерация заявки Google TRC
+
+Для веток **WSD Decay** (которые стартуют с `step=0` и обнулённого `tokens_seen` / `cumulative_flops` через `--init-from-checkpoint`) указывайте в записи `reports/scaling_points.json` поле `prior_metrics_jsonl` (список `metrics.jsonl` предшествующих этапов Stage 1 / Stage 2) и/или явные `prior_tokens` и `prior_flops` — `analyze_scaling.py` автоматически суммирует финальные `tokens_seen` и `cumulative_flops` предшествующих стадий с веткой decay:
+
+```json
+{
+  "rung": "rung1_decay",
+  "config": "configs/wsd_anneal/rung1_525m_decay.yaml",
+  "metrics_jsonl": "work/rung1_decay/metrics.jsonl",
+  "prior_metrics_jsonl": ["work/rung1_s1/metrics.jsonl", "work/rung1_s2/metrics.jsonl"],
+  "seq_len": 4096,
+  "is_annealed": true
+}
+```
 
 ```bash
 uv run --no-sync python scripts/analyze_scaling.py \

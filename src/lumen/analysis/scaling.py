@@ -95,6 +95,26 @@ def _validate_positive_float(value: Any, name: str) -> float:
     return out
 
 
+def _validate_non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+            value = int(value)
+        else:
+            raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative, got {value}")
+    return value
+
+
+def _validate_non_negative_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a non-negative finite float, got {value!r}")
+    out = float(value)
+    if not math.isfinite(out) or out < 0.0:
+        raise ValueError(f"{name} must be finite and non-negative, got {value!r}")
+    return out
+
+
 def _validate_points(points: Sequence[ScalingPoint]) -> None:
     if len(points) < 3:
         raise ValueError(f"At least 3 scaling points are required, got {len(points)}")
@@ -550,9 +570,13 @@ def extract_scaling_point_from_jsonl(
     *,
     seq_len: int,
     is_annealed: bool = True,
+    prior_tokens: int = 0,
+    prior_flops: float = 0.0,
 ) -> ScalingPoint:
     """Extract the final evaluation :class:`ScalingPoint` from a training metrics JSONL file."""
     _validate_positive_int(seq_len, "seq_len")
+    validated_prior_tokens = _validate_non_negative_int(prior_tokens, "prior_tokens")
+    validated_prior_flops = _validate_non_negative_float(prior_flops, "prior_flops")
     required_keys = ("val_loss", "val_bpb", "tokens_seen", "cumulative_flops")
 
     final_record: dict[str, Any] | None = None
@@ -582,8 +606,8 @@ def extract_scaling_point_from_jsonl(
         rung=rung,
         total_params=param_report.total,
         active_non_emb_params=param_report.active_non_emb,
-        tokens=tokens,
-        flops=flops,
+        tokens=tokens + validated_prior_tokens,
+        flops=flops + validated_prior_flops,
         val_loss=val_loss,
         val_bpb=val_bpb,
         is_annealed=is_annealed,

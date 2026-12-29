@@ -314,6 +314,32 @@ def test_extract_scaling_point_from_jsonl(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="eval"):
         extract_scaling_point_from_jsonl("rung0", cfg, no_eval, seq_len=4096)
 
+    # Prior tokens and FLOPs (e.g. pre-decay Stage 1/2 compute) are added cleanly.
+    point_with_prior = extract_scaling_point_from_jsonl(
+        "rung0_decay",
+        cfg,
+        metrics,
+        seq_len=4096,
+        is_annealed=True,
+        prior_tokens=5_000_000,
+        prior_flops=4.5e15,
+    )
+    assert point_with_prior.tokens == 6_000_000
+    assert math.isclose(point_with_prior.flops, 5.5e15, rel_tol=1e-12)
+
+    with pytest.raises(ValueError, match="prior_tokens"):
+        extract_scaling_point_from_jsonl(
+            "rung0", cfg, metrics, seq_len=4096, prior_tokens=-1
+        )
+    with pytest.raises(ValueError, match="prior_flops"):
+        extract_scaling_point_from_jsonl(
+            "rung0", cfg, metrics, seq_len=4096, prior_flops=-1.0
+        )
+    with pytest.raises(ValueError, match="prior_flops"):
+        extract_scaling_point_from_jsonl(
+            "rung0", cfg, metrics, seq_len=4096, prior_flops=float("nan")
+        )
+
 
 def test_build_trc_proposal_license_audit_and_sections() -> None:
     rung_configs = {
@@ -496,3 +522,91 @@ def test_cli_analyze_scaling_and_build_trc_proposal(tmp_path: Path) -> None:
     assert "LUMEN-4B" in proposal_text
     assert "Permissive License Audit" in proposal_text
     assert "Downstream evals strong across text and vision." in proposal_text
+
+
+def test_cli_analyze_scaling_accumulates_prior_metrics_jsonl(tmp_path: Path) -> None:
+    pts = _synthetic_hoffmann_points()
+    # Split pts[0] into Stage 1 (no val_loss) + Stage 2 (no val_loss) + Decay branch (with val_loss)
+    s1_toks = pts[0].tokens // 2
+    s2_toks = pts[0].tokens // 4
+    decay_toks = pts[0].tokens - s1_toks - s2_toks
+    s1_flops = pts[0].flops * 0.5
+    s2_flops = pts[0].flops * 0.25
+    decay_flops = pts[0].flops - s1_flops - s2_flops
+
+    s1_jsonl = tmp_path / "stage1.jsonl"
+    s1_jsonl.write_text(
+        json.dumps({"step": 100, "tokens_seen": s1_toks, "cumulative_flops": s1_flops}) + "\n",
+        encoding="utf-8",
+    )
+    s2_jsonl = tmp_path / "stage2.jsonl"
+    s2_jsonl.write_text(
+        json.dumps({"step": 50, "tokens_seen": s2_toks, "cumulative_flops": s2_flops}) + "\n",
+        encoding="utf-8",
+    )
+    decay_jsonl = tmp_path / "decay.jsonl"
+    decay_jsonl.write_text(
+        json.dumps(
+            {
+                "step": 20,
+                "val_loss": pts[0].val_loss,
+                "val_bpb": pts[0].val_bpb,
+                "tokens_seen": decay_toks,
+                "cumulative_flops": decay_flops,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    points_payload = [
+        {
+            "rung": "rung0_decay",
+            "config": str(CONFIGS_DIR / "rung0_145m.yaml"),
+            "metrics_jsonl": str(decay_jsonl),
+            "prior_metrics_jsonl": [str(s1_jsonl), str(s2_jsonl)],
+            "seq_len": 4096,
+            "is_annealed": True,
+        },
+        *[
+            {
+                "rung": p.rung,
+                "total_params": p.total_params,
+                "active_non_emb_params": p.active_non_emb_params,
+                "tokens": p.tokens,
+                "flops": p.flops,
+                "val_loss": p.val_loss,
+                "val_bpb": p.val_bpb,
+                "is_annealed": p.is_annealed,
+            }
+            for p in pts[1:]
+        ],
+    ]
+    points_json = tmp_path / "points_decay.json"
+    points_json.write_text(json.dumps(points_payload, indent=2), encoding="utf-8")
+
+    out_json = tmp_path / "scaling_decay.json"
+    out_md = tmp_path / "scaling_decay.md"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "analyze_scaling.py"),
+            "--points-json",
+            str(points_json),
+            "--rung3-config",
+            str(CONFIGS_DIR / "rung3_4b.yaml"),
+            "--output-json",
+            str(out_json),
+            "--output-markdown",
+            str(out_md),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    first_pt = data["points"][0]
+    assert first_pt["rung"] == "rung0_decay"
+    assert first_pt["tokens"] == pts[0].tokens
+    assert math.isclose(first_pt["flops"], pts[0].flops, rel_tol=1e-9)

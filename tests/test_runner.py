@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import shutil
@@ -359,6 +360,97 @@ def test_runner_soft_timeout_ephemeral_wipe_and_exact_resume(tmp_path: Path) -> 
     assert abs(res_part2.final_loss - res_cont.final_loss) < 1e-5
     assert res_part2.final_bpb is not None and res_cont.final_bpb is not None
     assert abs(res_part2.final_bpb - res_cont.final_bpb) < 1e-5
+
+
+def test_runner_cumulative_elapsed_s_monotonic_across_resume(tmp_path: Path) -> None:
+    cfg = _tiny_cfg()
+    manifest, storage = _make_manifest_and_storage(tmp_path)
+    work_dir = tmp_path / "work_elapsed"
+
+    # Session 1: 2 steps; start_t=100.0, pre-loop=100.0, after step1=112.0, after step2=125.0
+    s1_logger = JSONLMetricsLogger(
+        path=work_dir / "metrics.jsonl",
+        storage=storage,
+        remote_path="logs/elapsed_metrics.jsonl",
+    )
+    s1_runner = TrainingRunner(
+        cfg=cfg,
+        run_cfg=RunConfig(
+            max_steps=2,
+            batch_size=2,
+            seq_len=16,
+            stage=1,
+            seed=11,
+            log_every=1,
+            checkpoint_every=2,
+            max_wall_time_s=40_500.0,
+            resume=True,
+            work_dir=work_dir,
+        ),
+        mesh_cfg=MeshConfig(fsdp=1, ep=1),
+        ckpt_cfg=CheckpointConfig(
+            local_dir=work_dir / "ckpts",
+            remote_prefix="elapsed_ckpts",
+            keep_last=2,
+            async_remote_upload=False,
+        ),
+        storage=storage,
+        loader=_make_loader(manifest, storage, work_dir / "cache"),
+        logger=s1_logger,
+        clock_fn=_FakeClock([100.0, 100.0, 112.0, 125.0]),
+    )
+    res1 = s1_runner.run()
+    assert res1.final_step == 2
+
+    # Wipe ephemeral local disk before Session 2
+    shutil.rmtree(work_dir)
+
+    # Session 2: cold resume to step 4; start_t=500.0, pre-loop=500.0, after step3=510.0, after step4=520.0
+    s2_logger = JSONLMetricsLogger(
+        path=work_dir / "metrics.jsonl",
+        storage=storage,
+        remote_path="logs/elapsed_metrics.jsonl",
+    )
+    s2_runner = TrainingRunner(
+        cfg=cfg,
+        run_cfg=RunConfig(
+            max_steps=4,
+            batch_size=2,
+            seq_len=16,
+            stage=1,
+            seed=11,
+            log_every=1,
+            checkpoint_every=2,
+            max_wall_time_s=40_500.0,
+            resume=True,
+            work_dir=work_dir,
+        ),
+        mesh_cfg=MeshConfig(fsdp=1, ep=1),
+        ckpt_cfg=CheckpointConfig(
+            local_dir=work_dir / "ckpts",
+            remote_prefix="elapsed_ckpts",
+            keep_last=2,
+            async_remote_upload=False,
+        ),
+        storage=storage,
+        loader=_make_loader(manifest, storage, work_dir / "cache"),
+        logger=s2_logger,
+        clock_fn=_FakeClock([500.0, 500.0, 510.0, 520.0]),
+    )
+    res2 = s2_runner.run()
+    assert res2.final_step == 4
+
+    records = [
+        json.loads(line)
+        for line in (work_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [r["step"] for r in records] == [1, 2, 3, 4]
+    elapsed_vals = [float(r["elapsed_s"]) for r in records]
+    # Step 1 sampled AFTER step_fn -> 12.0 (not 0.0); Step 2 -> 25.0;
+    # Session 2 resumes from prior_elapsed_s=25.0 -> Step 3 = 35.0, Step 4 = 45.0.
+    assert elapsed_vals == [12.0, 25.0, 35.0, 45.0]
+    assert all(b > a for a, b in itertools.pairwise(elapsed_vals))
 
 
 def test_runner_signal_graceful_shutdown(tmp_path: Path) -> None:

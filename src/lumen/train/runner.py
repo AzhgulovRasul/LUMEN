@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -260,6 +261,7 @@ class TrainingRunner:
         final_bpb: float | None = None
         last_checkpoint_step: int | None = None
         last_metrics: dict[str, float] = {}
+        prior_elapsed_s = 0.0
 
         checkpointer = LumenCheckpointer(self.cfg, self.ckpt_cfg, storage=self.storage)
         try:
@@ -282,6 +284,13 @@ class TrainingRunner:
                     tokens_seen = restored.tokens_seen
                     last_checkpoint_step = restored.step
                     last_metrics = dict(restored.metrics)
+                    raw_prior_elapsed = last_metrics.get("elapsed_s", 0.0)
+                    if isinstance(raw_prior_elapsed, (int, float)) and not isinstance(
+                        raw_prior_elapsed, bool
+                    ):
+                        prior_val = float(raw_prior_elapsed)
+                        if math.isfinite(prior_val) and prior_val >= 0.0:
+                            prior_elapsed_s = prior_val
                     final_loss = float(last_metrics.get("total_loss", 0.0))
                     final_bpb = last_metrics.get("bpb")
                     self.loader.set_cursor(restored.cursor)
@@ -354,13 +363,13 @@ class TrainingRunner:
 
             stopped_reason: StoppedReason = "completed"
             session_tokens = 0
+            last_clock_t = self._clock_fn()
 
             while step < self.run_cfg.max_steps:
                 if self._stop_event.is_set():
                     stopped_reason = "signal"
                     break
-                step_clock_t = self._clock_fn()
-                if step_clock_t - start_t >= self.run_cfg.max_wall_time_s:
+                if last_clock_t - start_t >= self.run_cfg.max_wall_time_s:
                     stopped_reason = "soft_timeout"
                     break
 
@@ -406,6 +415,8 @@ class TrainingRunner:
                 mtp_loss_val = float(np.asarray(step_metrics.mtp_loss))
                 z_loss_val = float(np.asarray(step_metrics.z_loss))
                 grad_norm_val = float(np.asarray(step_metrics.grad_norm))
+                last_clock_t = self._clock_fn()
+                last_elapsed_s = prior_elapsed_s + max(0.0, float(last_clock_t - start_t))
 
                 final_loss = total_loss_val
                 num_bpb_tokens = int(np.sum(batch.loss_mask > 0.0))
@@ -426,7 +437,7 @@ class TrainingRunner:
                     "tokens_seen": float(tokens_seen),
                     "tok_per_s": session_tokens / perf_elapsed,
                     "cumulative_flops": float(step * step_flops),
-                    "elapsed_s": float(step_clock_t - start_t),
+                    "elapsed_s": last_elapsed_s,
                     "lr_scale": float(np.asarray(wsd_lr_scale(step))),
                 }
                 if bpb_val is not None:

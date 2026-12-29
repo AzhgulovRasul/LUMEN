@@ -217,6 +217,8 @@ def write_multimodal_shard(
                 raise ValueError(
                     f"Example {i} loss_mask shape {mask.shape} != token_ids shape {toks_u32.shape}"
                 )
+            if not bool(np.all(np.isfinite(mask))):
+                raise ValueError(f"Example {i} loss_mask must contain only finite values")
 
         token_chunks.append(toks_u32)
         mask_chunks.append(mask)

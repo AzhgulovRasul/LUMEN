@@ -181,7 +181,8 @@ def _check_sharded_train_step(
         wsd=WSDConfig(warmup_steps=10, stable_steps=100, decay_steps=10, min_lr_ratio=0.1),
     )
 
-    mesh = create_device_mesh(MeshConfig(fsdp=0, ep=1))
+    ep = 2 if (num_devices >= 2 and num_devices % 2 == 0) else 1
+    mesh = create_device_mesh(MeshConfig(fsdp=0, ep=ep))
     model = LumenModel(cfg, rngs=nnx.Rngs(0))
     model_def, params = nnx.split(model)
     tx = build_optimizer(cfg, params)
@@ -253,17 +254,23 @@ def _check_sharded_train_step(
     step_flops = estimate_step_flops(cfg, batch_size, seq_len)
     mfu_tpu_v5e8 = (step_flops / elapsed_s) / TPU_V5E8_PEAK_BF16_FLOPS_PER_S
 
+    cold_step_ms = float(elapsed_s * 1000.0)
     return {
         "passed": all_finite,
         "all_finite": all_finite,
         "batch_size": batch_size,
         "seq_len": seq_len,
-        "dtype": dtype_name,
+        "dtype": "float32",
+        "params_dtype": "float32",
+        "compute_dtype": "float32",
+        "requested_dtype": dtype_name,
         "mesh_fsdp": int(mesh.shape["fsdp"]),
         "mesh_ep": int(mesh.shape["ep"]),
         "total_loss": total_loss,
         "grad_norm": grad_norm,
-        "latency_ms": float(elapsed_s * 1000.0),
+        "latency_ms": cold_step_ms,
+        "cold_step_ms": cold_step_ms,
+        "includes_jit_compile": True,
         "tok_per_s": float(tok_per_s),
         "step_flops": float(step_flops),
         "mfu_tpu_v5e8": float(mfu_tpu_v5e8),

@@ -532,3 +532,15 @@ def test_prepare_multimodal_rejects_non_finite_loss_mask(tmp_path: Path) -> None
             license_id="mit",
         )
 
+
+def test_write_multimodal_shard_rejects_non_finite_loss_mask(tmp_path: Path) -> None:
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        ex = MultimodalExample(
+            token_ids=np.array([1, 2, 3], dtype=np.int32),
+            images=[],
+            loss_mask=np.array([1.0, bad_val, 1.0], dtype=np.float32),
+            num_utf8_bytes=6,
+        )
+        with pytest.raises(ValueError, match="finite"):
+            write_multimodal_shard([ex], tmp_path / "bad_mask_shard", "bad_mm", "mit")
+

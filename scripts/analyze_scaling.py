@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -29,6 +30,43 @@ def _resolve_path(raw: str, base_dir: Path) -> Path:
     return p
 
 
+def _extract_final_compute_from_jsonl(metrics_jsonl: Path) -> tuple[int, float]:
+    """Return final ``(tokens_seen, cumulative_flops)`` from a prior stage JSONL log."""
+    final_record: dict[str, Any] | None = None
+    text = metrics_jsonl.read_text(encoding="utf-8")
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        record = json.loads(line)
+        if not isinstance(record, dict):
+            raise TypeError(f"Expected JSON object at {metrics_jsonl}:{line_no}")
+        if record.get("tokens_seen") is not None and record.get("cumulative_flops") is not None:
+            final_record = record
+    if final_record is None:
+        raise ValueError(
+            f"No record containing ('tokens_seen', 'cumulative_flops') found in {metrics_jsonl}"
+        )
+    raw_tokens = final_record["tokens_seen"]
+    if isinstance(raw_tokens, bool) or not isinstance(raw_tokens, (int, float)):
+        raise TypeError(f"Invalid tokens_seen in {metrics_jsonl}: {raw_tokens!r}")
+    if isinstance(raw_tokens, float) and (not math.isfinite(raw_tokens) or not raw_tokens.is_integer()):
+        raise ValueError(f"Invalid tokens_seen in {metrics_jsonl}: {raw_tokens!r}")
+    tokens = int(raw_tokens)
+    if tokens < 0:
+        raise ValueError(f"tokens_seen must be non-negative in {metrics_jsonl}, got {tokens}")
+
+    raw_flops = final_record["cumulative_flops"]
+    if isinstance(raw_flops, bool) or not isinstance(raw_flops, (int, float)):
+        raise TypeError(f"Invalid cumulative_flops in {metrics_jsonl}: {raw_flops!r}")
+    flops = float(raw_flops)
+    if not math.isfinite(flops) or flops < 0.0:
+        raise ValueError(
+            f"cumulative_flops must be finite and non-negative in {metrics_jsonl}, got {raw_flops!r}"
+        )
+    return tokens, flops
+
+
 def _load_points(path: Path) -> list[ScalingPoint]:
     text = path.read_text(encoding="utf-8")
     raw: Any = json.loads(text) if path.suffix.lower() == ".json" else yaml.safe_load(text)
@@ -44,12 +82,27 @@ def _load_points(path: Path) -> list[ScalingPoint]:
             cfg_path = _resolve_path(str(entry["config"]), base_dir)
             metrics_path = _resolve_path(str(entry["metrics_jsonl"]), base_dir)
             cfg = load_config(cfg_path)
+            prior_tokens_total = int(entry.get("prior_tokens", 0))
+            prior_flops_total = float(entry.get("prior_flops", 0.0))
+            prior_jsonl_list = entry.get("prior_metrics_jsonl")
+            if prior_jsonl_list is not None:
+                if not isinstance(prior_jsonl_list, list):
+                    raise TypeError(
+                        f"points[{idx}].prior_metrics_jsonl in {path} must be a list of paths"
+                    )
+                for raw_prior_path in prior_jsonl_list:
+                    prior_path = _resolve_path(str(raw_prior_path), base_dir)
+                    p_tokens, p_flops = _extract_final_compute_from_jsonl(prior_path)
+                    prior_tokens_total += p_tokens
+                    prior_flops_total += p_flops
             point = extract_scaling_point_from_jsonl(
                 rung=str(entry["rung"]),
                 cfg=cfg,
                 metrics_jsonl=metrics_path,
                 seq_len=int(entry["seq_len"]),
                 is_annealed=bool(entry.get("is_annealed", True)),
+                prior_tokens=prior_tokens_total,
+                prior_flops=prior_flops_total,
             )
             points.append(point)
         else:
