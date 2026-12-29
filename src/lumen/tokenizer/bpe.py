@@ -7,12 +7,14 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import Literal
 
 from tokenizers import AddedToken, Regex, Tokenizer
 from tokenizers.decoders import ByteLevel as ByteLevelDecoder
 from tokenizers.models import BPE
 from tokenizers.pre_tokenizers import ByteLevel, Split
 from tokenizers.pre_tokenizers import Sequence as PreTokenizerSequence
+from tokenizers.trainers import BpeTrainer
 
 SPECIAL_TOKENS: tuple[str, ...] = (
     "<|bos|>",
@@ -189,6 +191,12 @@ class LumenTokenizer:
         """Load a serialized tokenizer from disk."""
         return cls(Tokenizer.from_file(str(path)))
 
+    def save(self, path: Path) -> None:
+        """Serialize the tokenizer to ``path``, creating parent directories."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self._tokenizer.save(str(target))
+
     @property
     def vocab_size(self) -> int:
         """Return total vocabulary size including special tokens."""
@@ -221,8 +229,13 @@ def train_bpe_tokenizer(
     texts: Iterable[str],
     vocab_size: int = 65_536,
     save_path: Path | None = None,
+    *,
+    backend: Literal["rust", "python"] = "rust",
 ) -> LumenTokenizer:
     """Train a byte-level BPE tokenizer from scratch on ``texts``."""
+    if backend not in ("rust", "python"):
+        raise ValueError(f"Unsupported backend {backend!r}; expected 'rust' or 'python'")
+
     min_vocab_size = 256 + len(SPECIAL_TOKENS)
     if vocab_size < min_vocab_size:
         raise ValueError(
@@ -230,19 +243,39 @@ def train_bpe_tokenizer(
             f"{len(SPECIAL_TOKENS)} special tokens), got {vocab_size}"
         )
 
-    vocab, merges = _train_byte_level_bpe(texts, vocab_size=vocab_size)
-    tokenizer = Tokenizer(BPE(vocab=vocab, merges=merges))
-    tokenizer.pre_tokenizer = PreTokenizerSequence(
+    pre_tokenizer = PreTokenizerSequence(
         [
             Split(Regex(_PRETOKENIZE_PATTERN), behavior="isolated"),
             ByteLevel(add_prefix_space=False, use_regex=False),
         ]
     )
-    tokenizer.decoder = ByteLevelDecoder()
-    tokenizer.add_special_tokens([AddedToken(token, special=True) for token in SPECIAL_TOKENS])
 
+    if backend == "rust":
+        tokenizer = Tokenizer(BPE())
+        tokenizer.pre_tokenizer = pre_tokenizer
+        tokenizer.decoder = ByteLevelDecoder()
+        trainer = BpeTrainer(
+            vocab_size=vocab_size,
+            special_tokens=list(SPECIAL_TOKENS),
+            initial_alphabet=ByteLevel.alphabet(),
+        )
+        tokenizer.train_from_iterator(texts, trainer=trainer)
+        for expected_id, token in enumerate(SPECIAL_TOKENS):
+            actual_id = tokenizer.token_to_id(token)
+            if actual_id != expected_id:
+                raise RuntimeError(
+                    f"Expected special token {token!r} at ID {expected_id}, got {actual_id}"
+                )
+    else:
+        vocab, merges = _train_byte_level_bpe(texts, vocab_size=vocab_size)
+        tokenizer = Tokenizer(BPE(vocab=vocab, merges=merges))
+        tokenizer.pre_tokenizer = pre_tokenizer
+        tokenizer.decoder = ByteLevelDecoder()
+        tokenizer.add_special_tokens(
+            [AddedToken(token, special=True) for token in SPECIAL_TOKENS]
+        )
+
+    result = LumenTokenizer(tokenizer)
     if save_path is not None:
-        save_path.parent.mkdir(parents=True, exist_ok=True)
-        tokenizer.save(str(save_path))
-
-    return LumenTokenizer(tokenizer)
+        result.save(save_path)
+    return result

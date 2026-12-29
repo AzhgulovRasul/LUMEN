@@ -14,6 +14,11 @@ from lumen.data.manifest import (
     save_manifest,
     validate_manifest,
 )
+from lumen.data.prepare import (
+    iter_text_documents,
+    prepare_multimodal_shards,
+    prepare_text_shards,
+)
 from lumen.data.shards import (
     MultimodalExample,
     MultimodalShardReader,
@@ -36,7 +41,10 @@ __all__ = [
     "ShardSpec",
     "TextShardReader",
     "compute_sha256",
+    "iter_text_documents",
     "load_manifest",
+    "prepare_multimodal_shards",
+    "prepare_text_shards",
     "save_manifest",
     "validate_manifest",
     "verify_sha256",

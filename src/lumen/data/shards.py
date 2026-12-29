@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -229,6 +230,11 @@ def write_multimodal_shard(
                 raise ValueError(
                     f"Example {i} image must have shape (H, W, 3), got {img_arr.shape}"
                 )
+            if not np.issubdtype(img_arr.dtype, np.number) or not bool(np.all(np.isfinite(img_arr))):
+                raise ValueError(
+                    f"Example {i} image must contain only finite numeric values, "
+                    f"got dtype={img_arr.dtype}"
+                )
             if img_arr.dtype != np.uint8:
                 img_arr = np.clip(img_arr, 0, 255).astype(np.uint8)
             arrays[f"img_{total_images}"] = img_arr
@@ -267,24 +273,34 @@ def write_multimodal_shard(
 
 
 class MultimodalShardReader:
-    """Reader over a Stage 2 ``.npz`` multimodal shard."""
+    """Lazy reader over a Stage 2 ``.npz`` multimodal shard.
+
+    Only metadata and token/mask arrays are loaded at open time; image arrays
+    (``img_{k}.npy``) are read on demand from the underlying ``ZipFile``.
+    """
 
     def __init__(self, npz_path: Path) -> None:
         self.npz_path = Path(npz_path)
         if not self.npz_path.is_file():
             raise FileNotFoundError(f"Multimodal shard .npz not found: {self.npz_path}")
 
-        with np.load(self.npz_path, allow_pickle=False) as data:
-            self._num_docs = int(data["num_docs"][0])
-            self._token_offsets = np.asarray(data["token_offsets"], dtype=np.uint64)
-            self._image_offsets = np.asarray(data["image_offsets"], dtype=np.uint64)
-            self._tokens = np.asarray(data["tokens"], dtype=np.uint32)
-            self._loss_masks = np.asarray(data["loss_masks"], dtype=np.float32)
-            self._num_utf8_bytes = np.asarray(data["num_utf8_bytes"], dtype=np.int64)
-            total_images = int(self._image_offsets[-1])
-            self._images: list[np.ndarray] = [
-                np.asarray(data[f"img_{k}"], dtype=np.uint8) for k in range(total_images)
-            ]
+        self._zip: zipfile.ZipFile | None = zipfile.ZipFile(self.npz_path, mode="r")
+        try:
+            self._num_docs = int(self._read_array("num_docs")[0])
+            self._token_offsets = np.asarray(self._read_array("token_offsets"), dtype=np.uint64)
+            self._image_offsets = np.asarray(self._read_array("image_offsets"), dtype=np.uint64)
+            self._tokens = np.asarray(self._read_array("tokens"), dtype=np.uint32)
+            self._loss_masks = np.asarray(self._read_array("loss_masks"), dtype=np.float32)
+            self._num_utf8_bytes = np.asarray(self._read_array("num_utf8_bytes"), dtype=np.int64)
+        except BaseException:
+            self.close()
+            raise
+
+    def _read_array(self, name: str) -> np.ndarray:
+        if self._zip is None:
+            raise ValueError("MultimodalShardReader is closed")
+        raw = self._zip.read(f"{name}.npy")
+        return np.asarray(np.load(io.BytesIO(raw), allow_pickle=False))
 
     @property
     def num_docs(self) -> int:
@@ -293,19 +309,28 @@ class MultimodalShardReader:
     def read_example(self, idx: int) -> MultimodalExample:
         if idx < 0 or idx >= self._num_docs:
             raise IndexError(f"example idx {idx} out of range [0, {self._num_docs})")
+        if self._zip is None:
+            raise ValueError("MultimodalShardReader is closed")
         t_start = int(self._token_offsets[idx])
         t_end = int(self._token_offsets[idx + 1])
         i_start = int(self._image_offsets[idx])
         i_end = int(self._image_offsets[idx + 1])
+        images = [
+            np.asarray(self._read_array(f"img_{k}"), dtype=np.uint8)
+            for k in range(i_start, i_end)
+        ]
         return MultimodalExample(
             token_ids=self._tokens[t_start:t_end].astype(np.int32, copy=True),
-            images=[img.copy() for img in self._images[i_start:i_end]],
+            images=images,
             loss_mask=self._loss_masks[t_start:t_end].copy(),
             num_utf8_bytes=int(self._num_utf8_bytes[idx]),
         )
 
     def close(self) -> None:
-        """No-op hook for uniform reader lifecycle management."""
+        """Close the underlying ZipFile handle so the shard can be unlinked on Windows."""
+        if self._zip is not None:
+            self._zip.close()
+            self._zip = None
 
     def __enter__(self) -> Self:
         return self
