@@ -17,6 +17,7 @@ import pytest
 from flax import nnx
 from jax.sharding import NamedSharding, PartitionSpec
 
+import lumen.model.kernels as kernels_mod
 from lumen.config import (
     AttentionConfig,
     ComputeDtype,
@@ -29,7 +30,9 @@ from lumen.config import (
     WSDConfig,
 )
 from lumen.data import DatasetManifest, DeterministicTextLoader, write_text_shard
+from lumen.model.kernels import deltanet_chunked_dispatch, gqa_attention_portable
 from lumen.model.lumen import LumenModel, compute_lumen_loss
+from lumen.model.moe import ModalityAwareMoE
 from lumen.storage.local import LocalStorage
 from lumen.train.checkpoint import CheckpointConfig
 from lumen.train.logging import JSONLMetricsLogger
@@ -518,6 +521,196 @@ def test_tpu_smoke_check_fp16_remat_cli(tmp_path: Path) -> None:
     assert step_check["mfu_tpu_v5e8"] > 0.0
 
 
+def test_sparse_ragged_dot_moe_matches_dense_reference_and_grads() -> None:
+    cfg = _tiny_cfg(compute_dtype="float32")
+    moe = ModalityAwareMoE(cfg, rngs=nnx.Rngs(17))
+    model_def, params = nnx.split(moe)
+
+    def _dense_reference(
+        m: ModalityAwareMoE,
+        x: jax.Array,
+        is_vision: jax.Array,
+        router_bias: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        orig_shape = x.shape
+        orig_dtype = x.dtype
+        is_vis_mask = is_vision.astype(jnp.bool_)[..., None]
+
+        logits = (
+            m.router_text(x)
+            if m.router_vision is None
+            else jnp.where(is_vis_mask, m.router_vision(x), m.router_text(x))
+        )
+        logits_f32 = logits.astype(jnp.float32)
+        z_loss = jnp.asarray(m.z_loss_weight, dtype=jnp.float32) * jnp.mean(
+            jnp.square(jax.scipy.special.logsumexp(logits_f32, axis=-1))
+        )
+        scores_raw = jax.nn.sigmoid(logits_f32)
+        selection_scores = scores_raw + jax.lax.stop_gradient(router_bias.astype(jnp.float32))
+        _, top_k_indices = jax.lax.top_k(selection_scores, m.top_k)
+        top_k_weights = jnp.take_along_axis(scores_raw, top_k_indices, axis=-1)
+        top_k_weights = top_k_weights / (jnp.sum(top_k_weights, axis=-1, keepdims=True) + 1e-8)
+
+        x_flat = x.reshape(-1, m.d_model)
+        idx_flat = top_k_indices.reshape(-1, m.top_k)
+        w_flat = top_k_weights.reshape(-1, m.top_k)
+        one_hot = jax.nn.one_hot(idx_flat, m.num_routed_experts, dtype=jnp.float32)
+        expert_loads = jnp.mean(one_hot, axis=(0, 1))
+        expert_weights = jnp.einsum("nk,nke->ne", w_flat, one_hot).astype(orig_dtype)
+
+        w_gate = m.w_gate[...].astype(orig_dtype)
+        w_up = m.w_up[...].astype(orig_dtype)
+        w_down = m.w_down[...].astype(orig_dtype)
+        gate = jnp.einsum("nd,edf->nef", x_flat, w_gate)
+        up = jnp.einsum("nd,edf->nef", x_flat, w_up)
+        expert_hidden = jax.nn.silu(gate.astype(jnp.float32)).astype(orig_dtype) * up
+        expert_out = jnp.einsum("nef,efd->ned", expert_hidden, w_down)
+        routed_out = jnp.einsum("ne,ned->nd", expert_weights, expert_out).reshape(orig_shape)
+
+        shared_text_out = (
+            m.shared_text(x) if m.shared_text is not None else jnp.zeros_like(x)
+        )
+        shared_out = (
+            jnp.where(is_vis_mask, m.shared_vision(x), shared_text_out)
+            if m.shared_vision is not None
+            else shared_text_out
+        )
+        return routed_out + shared_out, expert_loads, z_loss
+
+    key = jax.random.key(3)
+    x_f32 = jax.random.normal(key, (2, 16, cfg.d_model), dtype=jnp.float32) * 0.5
+    is_vis = jnp.array(
+        [[False] * 10 + [True] * 6, [True] * 4 + [False] * 12],
+        dtype=jnp.bool_,
+    )
+    bias = jnp.linspace(-0.2, 0.2, cfg.moe.num_routed_experts, dtype=jnp.float32)
+
+    # Confirm sparse ragged_dot primitive is emitted in Jaxpr
+    jaxpr = jax.make_jaxpr(lambda x_in: nnx.merge(model_def, params)(x_in, is_vis, bias).hidden)(
+        x_f32
+    )
+    prim_names = [eqn.primitive.name for eqn in jaxpr.jaxpr.eqns]
+    assert any("ragged_dot" in name for name in prim_names), (
+        f"Expected ragged_dot primitive in MoE jaxpr, got primitives: {sorted(set(prim_names))}"
+    )
+
+    # Float32 forward & gradient parity
+    out_sparse = moe(x_f32, is_vis, bias)
+    ref_hidden, ref_loads, ref_z = _dense_reference(moe, x_f32, is_vis, bias)
+    assert float(jnp.max(jnp.abs(out_sparse.hidden - ref_hidden))) < 1e-5
+    assert float(jnp.max(jnp.abs(out_sparse.expert_loads - ref_loads))) < 1e-6
+    assert float(jnp.abs(out_sparse.z_loss - ref_z)) < 1e-6
+
+    def loss_sparse(p: nnx.State, x_in: jax.Array) -> jax.Array:
+        out = nnx.merge(model_def, p)(x_in, is_vis, bias)
+        return jnp.mean(out.hidden**2) + out.z_loss
+
+    def loss_ref(p: nnx.State, x_in: jax.Array) -> jax.Array:
+        h, _, z = _dense_reference(nnx.merge(model_def, p), x_in, is_vis, bias)
+        return jnp.mean(h**2) + z
+
+    g_sparse_p, g_sparse_x = jax.grad(loss_sparse, argnums=(0, 1))(params, x_f32)
+    g_ref_p, g_ref_x = jax.grad(loss_ref, argnums=(0, 1))(params, x_f32)
+    assert float(jnp.max(jnp.abs(g_sparse_x - g_ref_x))) < 1e-5
+    for gs, gr in zip(jax.tree.leaves(g_sparse_p), jax.tree.leaves(g_ref_p), strict=True):
+        assert float(jnp.max(jnp.abs(gs - gr))) < 1e-5
+
+    # Float16 parity against dense reference (using FP16 compute params as in real training)
+    moe_f16 = nnx.merge(model_def, cast_params_for_compute(params, "float16"))
+    x_f16 = x_f32.astype(jnp.float16)
+    out_f16 = moe_f16(x_f16, is_vis, bias)
+    assert out_f16.hidden.dtype == jnp.float16
+    assert bool(jnp.all(jnp.isfinite(out_f16.hidden)))
+    assert float(jnp.max(jnp.abs(out_f16.hidden.astype(jnp.float32) - ref_hidden))) < 2e-2
+
+    # T=0 empty sequence guard (must not fail or produce NaNs)
+    x_empty = jnp.zeros((2, 0, cfg.d_model), dtype=jnp.float16)
+    vis_empty = jnp.zeros((2, 0), dtype=jnp.bool_)
+    out_empty = moe_f16(x_empty, vis_empty, bias)
+    assert out_empty.hidden.shape == (2, 0, cfg.d_model)
+    assert out_empty.hidden.dtype == jnp.float16
+    assert out_empty.expert_loads.shape == (cfg.moe.num_routed_experts,)
+    assert bool(jnp.all(jnp.isfinite(out_empty.expert_loads)))
+    assert bool(jnp.isfinite(out_empty.z_loss))
+
+
+def test_gqa_portable_fp16_tensor_core_parity() -> None:
+    key = jax.random.key(29)
+    kq, kk, kv = jax.random.split(key, 3)
+    b, t, h_q, h_kv, d = 2, 32, 4, 2, 16
+
+    q_f32 = jax.random.normal(kq, (b, t, h_q, d), dtype=jnp.float32) * 0.5
+    k_f32 = jax.random.normal(kk, (b, t, h_kv, d), dtype=jnp.float32) * 0.5
+    v_f32 = jax.random.normal(kv, (b, t, h_kv, d), dtype=jnp.float32) * 0.5
+    doc_ids = jnp.array(
+        [[0] * 12 + [1] * 20, [0] * 8 + [1] * 10 + [2] * 14],
+        dtype=jnp.int32,
+    )
+
+    ref = gqa_attention_portable(q_f32, k_f32, v_f32, doc_ids=doc_ids)
+
+    for dt in (jnp.float16, jnp.bfloat16):
+        out = gqa_attention_portable(
+            q_f32.astype(dt), k_f32.astype(dt), v_f32.astype(dt), doc_ids=doc_ids
+        )
+        assert out.dtype == dt
+        assert bool(jnp.all(jnp.isfinite(out)))
+        max_diff = float(jnp.max(jnp.abs(out.astype(jnp.float32) - ref)))
+        assert max_diff < 2e-2, f"gqa_attention_portable {dt} diff={max_diff}"
+
+    # Verify FP16 dot_general uses FP16 operands with FP32 accumulation (Tensor Cores)
+    jaxpr = jax.make_jaxpr(gqa_attention_portable)(
+        q_f32.astype(jnp.float16),
+        k_f32.astype(jnp.float16),
+        v_f32.astype(jnp.float16),
+        doc_ids,
+    )
+    dot_eqns = [eqn for eqn in jaxpr.jaxpr.eqns if eqn.primitive.name == "dot_general"]
+    assert len(dot_eqns) >= 2
+    for eqn in dot_eqns:
+        assert eqn.invars[0].aval.dtype == jnp.float16
+        assert eqn.invars[1].aval.dtype == jnp.float16
+        assert eqn.params.get("preferred_element_type") == jnp.float32
+
+
+def test_deltanet_dispatch_uses_tpu_kernel_on_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    key = jax.random.key(31)
+    kq, kk, kv = jax.random.split(key, 3)
+    b, t, h, d = 2, 16, 4, 8
+    q = jax.random.normal(kq, (b, t, h, d), dtype=jnp.float16) * 0.25
+    k = jax.random.normal(kk, (b, t, h, d), dtype=jnp.float16) * 0.25
+    v = jax.random.normal(kv, (b, t, h, d), dtype=jnp.float16) * 0.25
+    alpha = jnp.full((b, t, h), 0.9, dtype=jnp.float32)
+    beta = jnp.full((b, t, h), 0.1, dtype=jnp.float32)
+    doc_ids = jnp.zeros((b, t), dtype=jnp.int32)
+
+    orig_tpu_fn = kernels_mod.deltanet_chunked_tpu
+    calls: list[int] = []
+
+    def _spy(
+        q_: jax.Array,
+        k_: jax.Array,
+        v_: jax.Array,
+        a_: jax.Array,
+        b_: jax.Array,
+        chunk_size: int = 64,
+        doc_ids: jax.Array | None = None,
+    ) -> jax.Array:
+        calls.append(chunk_size)
+        return orig_tpu_fn(q_, k_, v_, a_, b_, chunk_size=chunk_size, doc_ids=doc_ids)
+
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    monkeypatch.setattr(kernels_mod, "deltanet_chunked_tpu", _spy)
+
+    out = deltanet_chunked_dispatch(
+        q, k, v, alpha, beta, chunk_size=8, doc_ids=doc_ids, backend="auto"
+    )
+    assert calls == [8], f"Expected deltanet_chunked_tpu to be invoked on GPU, got calls={calls}"
+    assert out.shape == (b, t, h, d)
+    assert out.dtype == jnp.float16
+    assert bool(jnp.all(jnp.isfinite(out)))
+
+
 def test_gpu_t4x2_notebook_valid_json_and_python_ast() -> None:
     nb_path = _REPO_ROOT / "notebooks" / "00_lumen_gpu_t4x2_smoke_and_setup.ipynb"
     assert nb_path.is_file(), f"Missing notebook: {nb_path}"
@@ -531,3 +724,30 @@ def test_gpu_t4x2_notebook_valid_json_and_python_ast() -> None:
     for idx, cell in enumerate(code_cells):
         source = "".join(cell["source"]) if isinstance(cell["source"], list) else str(cell["source"])
         ast.parse(source, filename=f"{nb_path.name}#code_cell_{idx}")
+
+    cell3_src = "".join(cells[2]["source"])
+    assert 'str(REPO_DIR / "src")' in cell3_src
+    assert "sys.path.insert(0," in cell3_src
+
+    cell7_src = "".join(cells[6]["source"])
+    sys_path_idx = cell7_src.index('"/kaggle/working/LUMEN/src"')
+    lumen_import_idx = cell7_src.index("from lumen.")
+    assert sys_path_idx < lumen_import_idx
+    assert "(2, 4)" in cell7_src or ("batch_size = 2" in cell7_src and "batch_size = 4" in cell7_src) or "[2, 4]" in cell7_src
+
+
+def test_tpu_v5e8_notebook_valid_json_and_python_ast() -> None:
+    nb_path = _REPO_ROOT / "notebooks" / "00_lumen_tpu_v5e8_smoke_and_setup.ipynb"
+    assert nb_path.is_file(), f"Missing notebook: {nb_path}"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    cells = nb["cells"]
+    code_cells = [c for c in cells if c["cell_type"] == "code"]
+    assert len(code_cells) >= 1
+    for idx, cell in enumerate(code_cells):
+        source = "".join(cell["source"]) if isinstance(cell["source"], list) else str(cell["source"])
+        ast.parse(source, filename=f"{nb_path.name}#code_cell_{idx}")
+
+    cell3_src = "".join(cells[2]["source"])
+    assert 'str(REPO_DIR / "src")' in cell3_src
+    assert "sys.path.insert(0," in cell3_src

@@ -107,24 +107,51 @@ class ModalityAwareMoE(nnx.Module):
         top_k_weights = jnp.take_along_axis(scores_raw, top_k_indices, axis=-1)
         top_k_weights = top_k_weights / (jnp.sum(top_k_weights, axis=-1, keepdims=True) + 1e-8)
 
-        # Flatten token dimensions for portable batched expert einsum
+        # Flatten token dimensions for sparse token-drop-free ragged_dot dispatch
         x_flat = x.reshape(-1, self.d_model)
-        idx_flat = top_k_indices.reshape(-1, self.top_k)
-        w_flat = top_k_weights.reshape(-1, self.top_k)
+        n = x_flat.shape[0]
+        if n == 0:
+            z_loss = jnp.asarray(0.0, dtype=jnp.float32)
+            expert_loads = jnp.zeros((self.num_routed_experts,), dtype=jnp.float32)
+            routed_out = jnp.zeros(orig_shape, dtype=orig_dtype)
+        else:
+            idx_flat = top_k_indices.reshape(-1)
+            w_flat = top_k_weights.reshape(-1)
+            token_indices = jnp.repeat(jnp.arange(n, dtype=jnp.int32), self.top_k)
 
-        one_hot = jax.nn.one_hot(idx_flat, self.num_routed_experts, dtype=jnp.float32)
-        expert_loads = jnp.mean(one_hot, axis=(0, 1))
-        expert_weights = jnp.einsum("nk,nke->ne", w_flat, one_hot).astype(orig_dtype)
+            order = jnp.argsort(idx_flat)
+            sorted_experts = idx_flat[order]
+            sorted_tokens = token_indices[order]
+            sorted_weights = w_flat[order]
 
-        w_gate = self.w_gate[...].astype(orig_dtype)
-        w_up = self.w_up[...].astype(orig_dtype)
-        w_down = self.w_down[...].astype(orig_dtype)
+            group_sizes = jnp.bincount(
+                sorted_experts, length=self.num_routed_experts
+            ).astype(jnp.int32)
+            expert_loads = group_sizes.astype(jnp.float32) / max(n * self.top_k, 1)
 
-        gate = jnp.einsum("nd,edf->nef", x_flat, w_gate)
-        up = jnp.einsum("nd,edf->nef", x_flat, w_up)
-        expert_hidden = jax.nn.silu(gate.astype(jnp.float32)).astype(orig_dtype) * up
-        expert_out = jnp.einsum("nef,efd->ned", expert_hidden, w_down)
-        routed_out = jnp.einsum("ne,ned->nd", expert_weights, expert_out).reshape(orig_shape)
+            w_gate = self.w_gate[...].astype(orig_dtype)
+            w_up = self.w_up[...].astype(orig_dtype)
+            w_down = self.w_down[...].astype(orig_dtype)
+
+            x_sorted = x_flat[sorted_tokens]
+            gate = jax.lax.ragged_dot(
+                x_sorted, w_gate, group_sizes, preferred_element_type=jnp.float32
+            )
+            up = jax.lax.ragged_dot(
+                x_sorted, w_up, group_sizes, preferred_element_type=jnp.float32
+            )
+            expert_hidden = (jax.nn.silu(gate) * up).astype(orig_dtype)
+            out_sorted = jax.lax.ragged_dot(
+                expert_hidden, w_down, group_sizes, preferred_element_type=jnp.float32
+            )
+
+            routed_out = (
+                jnp.zeros((n, self.d_model), dtype=jnp.float32)
+                .at[sorted_tokens]
+                .add(out_sorted * sorted_weights.astype(jnp.float32)[:, None])
+                .astype(orig_dtype)
+                .reshape(orig_shape)
+            )
 
         # Static XLA-safe modality-specific shared experts
         shared_text_out = (

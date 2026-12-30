@@ -85,7 +85,7 @@ def gqa_attention_portable(
         v = jnp.repeat(v, repeats, axis=2)
 
     scale = 1.0 / math.sqrt(d)
-    scores = jnp.einsum("bthd,bshd->bhts", q.astype(jnp.float32), k.astype(jnp.float32)) * scale
+    scores = jnp.einsum("bthd,bshd->bhts", q, k, preferred_element_type=jnp.float32) * scale
 
     idx = jnp.arange(t)
     causal_mask = idx[:, None] >= idx[None, :]
@@ -98,7 +98,15 @@ def gqa_attention_portable(
 
     scores = jnp.where(mask, scores, -jnp.inf)
     attn_weights = jax.nn.softmax(scores, axis=-1)
-    out = jnp.einsum("bhts,bshd->bthd", attn_weights, v.astype(jnp.float32))
+    if orig_dtype == jnp.float16:
+        out = jnp.einsum(
+            "bhts,bshd->bthd",
+            attn_weights.astype(orig_dtype),
+            v,
+            preferred_element_type=jnp.float32,
+        )
+    else:
+        out = jnp.einsum("bhts,bshd->bthd", attn_weights, v.astype(jnp.float32))
     return out.astype(orig_dtype)
 
 
@@ -331,7 +339,9 @@ def deltanet_chunked_tpu(
     g_diff = g[..., :, None] - g[..., None, :]
     decay = jnp.where(causal_same_seg, jnp.exp(jnp.where(causal_same_seg, g_diff, 0.0)), 0.0)
 
-    kk = jnp.einsum("bnhik,bnhjk->bnhij", k_c, k_c)
+    k_c_in = k_c.astype(orig_dtype)
+    q_c_in = q_c.astype(orig_dtype)
+    kk = jnp.einsum("bnhik,bnhjk->bnhij", k_c_in, k_c_in, preferred_element_type=jnp.float32)
     lower = jnp.where(strict_causal_same_seg, beta_c[..., :, None] * decay * kk, 0.0)
 
     inv_unit_lower = _invert_unit_lower_mxu(lower)
@@ -342,7 +352,7 @@ def deltanet_chunked_tpu(
     w_chunks = sol[..., :d_k]
     u0_chunks = sol[..., d_k:]
 
-    qk = jnp.einsum("bnhik,bnhjk->bnhij", q_c, k_c)
+    qk = jnp.einsum("bnhik,bnhjk->bnhij", q_c_in, k_c_in, preferred_element_type=jnp.float32)
     p_chunks = jnp.where(causal_same_seg, decay * qk, 0.0)
     gamma_end = decay[..., -1, :]
     gamma_chunk_total = gamma_prev[..., -1]
@@ -392,7 +402,7 @@ def deltanet_chunked_dispatch(
             f"kernel_backend must be one of {sorted(_VALID_BACKENDS)}, got {backend!r}"
         )
     use_tpu_kernel = backend == "pallas" or (
-        backend == "auto" and jax.default_backend() == "tpu"
+        backend == "auto" and jax.default_backend() in ("tpu", "gpu")
     )
     if use_tpu_kernel:
         return deltanet_chunked_tpu(q, k, v, alpha, beta, chunk_size=chunk_size, doc_ids=doc_ids)

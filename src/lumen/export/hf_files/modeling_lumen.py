@@ -632,17 +632,24 @@ class LumenModalityAwareMoE(nn.Module):
         w_flat = top_k_weights.reshape(-1, self.top_k)
 
         one_hot = F.one_hot(idx_flat, self.num_routed_experts).to(torch.float32)
-        expert_weights = torch.einsum("nk,nke->ne", w_flat, one_hot).to(orig_dtype)
+        expert_weights = torch.einsum("nk,nke->ne", w_flat, one_hot)
 
         w_gate = self.w_gate.to(orig_dtype)
         w_up = self.w_up.to(orig_dtype)
         w_down = self.w_down.to(orig_dtype)
 
-        gate = torch.einsum("nd,edf->nef", x_flat, w_gate)
-        up = torch.einsum("nd,edf->nef", x_flat, w_up)
-        expert_hidden = F.silu(gate.to(torch.float32)).to(orig_dtype) * up
-        expert_out = torch.einsum("nef,efd->ned", expert_hidden, w_down)
-        routed_out = torch.einsum("ne,ned->nd", expert_weights, expert_out).reshape(orig_shape)
+        x_f32 = x_flat.to(torch.float32)
+        gate = torch.einsum("nd,edf->nef", x_f32, w_gate.to(torch.float32))
+        up = torch.einsum("nd,edf->nef", x_f32, w_up.to(torch.float32))
+        expert_hidden = (F.silu(gate) * up).to(orig_dtype)
+        expert_out = torch.einsum(
+            "nef,efd->ned", expert_hidden.to(torch.float32), w_down.to(torch.float32)
+        )
+        routed_out = (
+            torch.einsum("ne,ned->nd", expert_weights, expert_out)
+            .to(orig_dtype)
+            .reshape(orig_shape)
+        )
 
         shared_text_out = (
             self.shared_text(x) if self.shared_text is not None else torch.zeros_like(x)
