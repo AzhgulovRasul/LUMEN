@@ -479,7 +479,7 @@ def test_tpu_smoke_check_cli_portable(tmp_path: Path) -> None:
 
     step_check = payload["checks"]["sharded_train_step"]
     assert step_check["params_dtype"] == "float32"
-    assert step_check["compute_dtype"] == "float32"
+    assert step_check["compute_dtype"] == "bfloat16"
     assert step_check["includes_jit_compile"] is True
     assert step_check["cold_step_ms"] > 0.0
     assert step_check["cold_step_ms"] == step_check["latency_ms"]

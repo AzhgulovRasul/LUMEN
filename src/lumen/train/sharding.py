@@ -16,6 +16,15 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec
 from lumen.config import LumenConfig
 from lumen.model.lumen import LumenModel, compute_lumen_loss
 from lumen.model.moe import update_router_biases
+from lumen.train.precision import (
+    DynamicLossScale,
+    all_grads_finite,
+    cast_params_for_compute,
+    init_loss_scale,
+    scale_loss,
+    unscale_grads,
+    update_loss_scale,
+)
 from lumen.train.step import TrainStepMetrics, _freeze_vision_leaves
 
 _MeshLike = Mesh | AbstractMesh
@@ -193,6 +202,17 @@ def shard_pytree(tree: Any, sharding_tree: Any) -> Any:
     return jax.tree.map(jax.device_put, tree, sharding_tree)
 
 
+def _select_if_finite(candidate: Any, old: Any, grads_finite: jax.Array) -> Any:
+    """Branchlessly keep ``old`` leaves when ``~grads_finite``."""
+
+    def _sel(new_leaf: Any, old_leaf: Any) -> Any:
+        if isinstance(new_leaf, jax.Array) and isinstance(old_leaf, jax.Array):
+            return jnp.where(grads_finite, new_leaf, old_leaf)
+        return new_leaf
+
+    return jax.tree.map(_sel, candidate, old)
+
+
 def make_sharded_train_step(
     model_def: nnx.GraphDef[LumenModel],
     cfg: LumenConfig,
@@ -209,6 +229,8 @@ def make_sharded_train_step(
     _validate_mesh_axes(mesh)
     replicated = NamedSharding(mesh, PartitionSpec())
     has_moe = cfg.arch_mode != "dense" and cfg.num_layers > 1
+    use_fp16_scale = cfg.compute_dtype == "float16"
+    static_ls = init_loss_scale(cfg.compute_dtype, initial_scale=1024.0)
     compiled_cache: dict[
         tuple[bool, bool, bool, bool, bool],
         Callable[..., tuple[nnx.State, optax.OptState, jax.Array | None, TrainStepMetrics]],
@@ -231,7 +253,8 @@ def make_sharded_train_step(
         def loss_fn(
             p: nnx.State,
         ) -> tuple[jax.Array, tuple[dict[str, jax.Array], jax.Array | None]]:
-            model = nnx.merge(model_def, p)
+            p_compute = cast_params_for_compute(p, cfg.compute_dtype)
+            model = nnx.merge(model_def, p_compute)
             output = model(
                 input_ids,
                 pos_ids,
@@ -245,9 +268,13 @@ def make_sharded_train_step(
             total_loss, loss_metrics = compute_lumen_loss(
                 output, targets, loss_mask, cfg, doc_ids=doc_ids
             )
-            return total_loss, (loss_metrics, output.expert_loads)
+            opt_loss = scale_loss(total_loss, static_ls) if use_fp16_scale else total_loss
+            return opt_loss, (loss_metrics, output.expert_loads)
 
-        (_, (loss_metrics, expert_loads)), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
+        (_, (loss_metrics, expert_loads)), raw_grads = jax.value_and_grad(loss_fn, has_aux=True)(
+            params
+        )
+        grads = unscale_grads(raw_grads, static_ls) if use_fp16_scale else raw_grads
         grad_norm = optax.tree.norm(grads)
 
         updates, candidate_opt_state = tx.update(grads, opt_state, params)
@@ -269,7 +296,15 @@ def make_sharded_train_step(
                 cfg.moe.router_bias_gamma,
             )
         else:
+            base_biases = router_biases
             new_router_biases = router_biases
+
+        if use_fp16_scale:
+            grads_finite = all_grads_finite(grads)
+            new_params = _select_if_finite(new_params, params, grads_finite)
+            new_opt_state = _select_if_finite(new_opt_state, opt_state, grads_finite)
+            if new_router_biases is not None and base_biases is not None:
+                new_router_biases = _select_if_finite(new_router_biases, base_biases, grads_finite)
 
         metrics = TrainStepMetrics(
             total_loss=loss_metrics["total_loss"],
@@ -370,3 +405,334 @@ def make_sharded_train_step(
         )
 
     return step_fn
+
+
+def make_sharded_microbatch_grad_step(
+    model_def: nnx.GraphDef[LumenModel],
+    cfg: LumenConfig,
+    mesh: Mesh,
+    param_sharding: Any,
+    router_bias_sharding: NamedSharding | None,
+    batch_sharding: NamedSharding,
+) -> Callable[..., tuple[nnx.State, dict[str, jax.Array], jax.Array | None, jax.Array]]:
+    """Create a JIT-compiled microbatch gradient step for gradient accumulation / FP16 scaling."""
+    _validate_mesh_axes(mesh)
+    replicated = NamedSharding(mesh, PartitionSpec())
+    has_moe = cfg.arch_mode != "dense" and cfg.num_layers > 1
+    use_fp16_scale = cfg.compute_dtype == "float16"
+    compiled_cache: dict[
+        tuple[bool, bool, bool, bool, bool],
+        Callable[..., tuple[nnx.State, dict[str, jax.Array], jax.Array | None, jax.Array]],
+    ] = {}
+
+    def _raw_microbatch(
+        params: nnx.State,
+        router_biases: jax.Array | None,
+        loss_scale: DynamicLossScale,
+        input_ids: jax.Array,
+        pos_ids: jax.Array,
+        is_vision: jax.Array,
+        targets: jax.Array,
+        loss_mask: jax.Array,
+        vision_embeds: jax.Array | None,
+        doc_ids: jax.Array | None,
+        images: jax.Array | None,
+        vision_slot_indices: jax.Array | None,
+    ) -> tuple[nnx.State, dict[str, jax.Array], jax.Array | None, jax.Array]:
+        def loss_fn(
+            p: nnx.State,
+        ) -> tuple[jax.Array, tuple[dict[str, jax.Array], jax.Array | None]]:
+            p_compute = cast_params_for_compute(p, cfg.compute_dtype)
+            model = nnx.merge(model_def, p_compute)
+            output = model(
+                input_ids,
+                pos_ids,
+                is_vision,
+                router_biases=router_biases,
+                vision_embeds=vision_embeds,
+                doc_ids=doc_ids,
+                images=images,
+                vision_slot_indices=vision_slot_indices,
+            )
+            total_loss, loss_metrics = compute_lumen_loss(
+                output, targets, loss_mask, cfg, doc_ids=doc_ids
+            )
+            opt_loss = scale_loss(total_loss, loss_scale) if use_fp16_scale else total_loss
+            return opt_loss, (loss_metrics, output.expert_loads)
+
+        (_, (loss_metrics, expert_loads)), raw_grads = jax.value_and_grad(loss_fn, has_aux=True)(
+            params
+        )
+        if use_fp16_scale:
+            grads_f32 = unscale_grads(raw_grads, loss_scale)
+        else:
+            grads_f32 = jax.tree.map(
+                lambda x: (
+                    x.astype(jnp.float32)
+                    if isinstance(x, jax.Array) and jnp.issubdtype(x.dtype, jnp.floating)
+                    else x
+                ),
+                raw_grads,
+            )
+        has_vision = jnp.any(is_vision.astype(jnp.bool_))
+        return grads_f32, loss_metrics, expert_loads, has_vision
+
+    def _get_compiled(
+        presence: tuple[bool, bool, bool, bool, bool],
+    ) -> Callable[..., tuple[nnx.State, dict[str, jax.Array], jax.Array | None, jax.Array]]:
+        compiled = compiled_cache.get(presence)
+        if compiled is not None:
+            return compiled
+
+        (
+            has_router_biases,
+            has_vision_embeds,
+            has_doc_ids,
+            has_images,
+            has_vision_slot_indices,
+        ) = presence
+
+        eff_router_sharding = (
+            router_bias_sharding if router_bias_sharding is not None else replicated
+        )
+        in_shardings: tuple[Any, ...] = (
+            param_sharding,
+            eff_router_sharding if has_router_biases else None,
+            replicated,
+            batch_sharding,
+            batch_sharding,
+            batch_sharding,
+            batch_sharding,
+            batch_sharding,
+            batch_sharding if has_vision_embeds else None,
+            batch_sharding if has_doc_ids else None,
+            batch_sharding if has_images else None,
+            batch_sharding if has_vision_slot_indices else None,
+        )
+        out_shardings: tuple[Any, ...] = (
+            param_sharding,
+            replicated,
+            replicated if has_moe else None,
+            replicated,
+        )
+        compiled = jax.jit(
+            _raw_microbatch,
+            in_shardings=in_shardings,
+            out_shardings=out_shardings,
+        )
+        compiled_cache[presence] = compiled
+        return compiled
+
+    def microbatch_fn(
+        params: nnx.State,
+        router_biases: jax.Array | None,
+        loss_scale: DynamicLossScale,
+        input_ids: jax.Array,
+        pos_ids: jax.Array,
+        is_vision: jax.Array,
+        targets: jax.Array,
+        loss_mask: jax.Array,
+        *,
+        vision_embeds: jax.Array | None = None,
+        doc_ids: jax.Array | None = None,
+        images: jax.Array | None = None,
+        vision_slot_indices: jax.Array | None = None,
+    ) -> tuple[nnx.State, dict[str, jax.Array], jax.Array | None, jax.Array]:
+        presence = (
+            router_biases is not None,
+            vision_embeds is not None,
+            doc_ids is not None,
+            images is not None,
+            vision_slot_indices is not None,
+        )
+        compiled = _get_compiled(presence)
+        return compiled(
+            params,
+            router_biases,
+            loss_scale,
+            input_ids,
+            pos_ids,
+            is_vision,
+            targets,
+            loss_mask,
+            vision_embeds,
+            doc_ids,
+            images,
+            vision_slot_indices,
+        )
+
+    return microbatch_fn
+
+
+def make_sharded_apply_updates_step(
+    cfg: LumenConfig,
+    tx: optax.GradientTransformation,
+    mesh: Mesh,
+    param_sharding: Any,
+    opt_state_sharding: Any,
+    router_bias_sharding: NamedSharding | None,
+    *,
+    donate: bool = False,
+) -> Callable[
+    ...,
+    tuple[
+        nnx.State,
+        optax.OptState,
+        jax.Array | None,
+        DynamicLossScale,
+        jax.Array,
+        jax.Array,
+    ],
+]:
+    """Create a JIT-compiled optimizer update step with FP16 overflow guard & dynamic loss scale."""
+    _validate_mesh_axes(mesh)
+    replicated = NamedSharding(mesh, PartitionSpec())
+    use_fp16_scale = cfg.compute_dtype == "float16"
+    compiled_cache: dict[
+        tuple[bool, bool],
+        Callable[
+            ...,
+            tuple[
+                nnx.State,
+                optax.OptState,
+                jax.Array | None,
+                DynamicLossScale,
+                jax.Array,
+                jax.Array,
+            ],
+        ],
+    ] = {}
+
+    def _raw_apply(
+        params: nnx.State,
+        opt_state: optax.OptState,
+        router_biases: jax.Array | None,
+        mean_grads: nnx.State,
+        mean_expert_loads: jax.Array | None,
+        has_vision: jax.Array,
+        loss_scale: DynamicLossScale,
+    ) -> tuple[
+        nnx.State,
+        optax.OptState,
+        jax.Array | None,
+        DynamicLossScale,
+        jax.Array,
+        jax.Array,
+    ]:
+        grad_norm = optax.tree.norm(mean_grads)
+        grads_finite = all_grads_finite(mean_grads)
+
+        updates, candidate_opt_state = tx.update(mean_grads, opt_state, params)
+        candidate_params = optax.apply_updates(params, updates)
+
+        new_params = _freeze_vision_leaves(candidate_params, params, has_vision)
+        new_opt_state = _freeze_vision_leaves(candidate_opt_state, opt_state, has_vision)
+
+        if mean_expert_loads is not None:
+            base_biases = (
+                router_biases
+                if router_biases is not None
+                else jnp.zeros_like(mean_expert_loads, dtype=jnp.float32)
+            )
+            new_router_biases: jax.Array | None = update_router_biases(
+                base_biases,
+                mean_expert_loads,
+                cfg.moe.router_bias_gamma,
+            )
+        else:
+            base_biases = router_biases
+            new_router_biases = router_biases
+
+        if use_fp16_scale:
+            new_params = _select_if_finite(new_params, params, grads_finite)
+            new_opt_state = _select_if_finite(new_opt_state, opt_state, grads_finite)
+            if new_router_biases is not None and base_biases is not None:
+                new_router_biases = _select_if_finite(new_router_biases, base_biases, grads_finite)
+            new_loss_scale = update_loss_scale(loss_scale, grads_finite)
+        else:
+            new_loss_scale = loss_scale
+
+        return new_params, new_opt_state, new_router_biases, new_loss_scale, grad_norm, grads_finite
+
+    def _get_compiled(
+        presence: tuple[bool, bool],
+    ) -> Callable[
+        ...,
+        tuple[
+            nnx.State,
+            optax.OptState,
+            jax.Array | None,
+            DynamicLossScale,
+            jax.Array,
+            jax.Array,
+        ],
+    ]:
+        compiled = compiled_cache.get(presence)
+        if compiled is not None:
+            return compiled
+
+        has_router_biases, has_expert_loads = presence
+        eff_router_sharding = (
+            router_bias_sharding if router_bias_sharding is not None else replicated
+        )
+        in_shardings: tuple[Any, ...] = (
+            param_sharding,
+            opt_state_sharding,
+            eff_router_sharding if has_router_biases else None,
+            param_sharding,
+            replicated if has_expert_loads else None,
+            replicated,
+            replicated,
+        )
+        out_router_sharding = (
+            eff_router_sharding if (has_router_biases or has_expert_loads) else None
+        )
+        out_shardings: tuple[Any, ...] = (
+            param_sharding,
+            opt_state_sharding,
+            out_router_sharding,
+            replicated,
+            replicated,
+            replicated,
+        )
+        donate_argnums: tuple[int, ...] = (
+            ((0, 1, 2) if has_router_biases else (0, 1)) if donate else ()
+        )
+        compiled = jax.jit(
+            _raw_apply,
+            in_shardings=in_shardings,
+            out_shardings=out_shardings,
+            donate_argnums=donate_argnums,
+        )
+        compiled_cache[presence] = compiled
+        return compiled
+
+    def apply_fn(
+        params: nnx.State,
+        opt_state: optax.OptState,
+        router_biases: jax.Array | None,
+        mean_grads: nnx.State,
+        mean_expert_loads: jax.Array | None,
+        has_vision: jax.Array,
+        loss_scale: DynamicLossScale,
+    ) -> tuple[
+        nnx.State,
+        optax.OptState,
+        jax.Array | None,
+        DynamicLossScale,
+        jax.Array,
+        jax.Array,
+    ]:
+        presence = (router_biases is not None, mean_expert_loads is not None)
+        compiled = _get_compiled(presence)
+        return compiled(
+            params,
+            opt_state,
+            router_biases,
+            mean_grads,
+            mean_expert_loads,
+            has_vision,
+            loss_scale,
+        )
+
+    return apply_fn

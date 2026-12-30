@@ -10,9 +10,11 @@ import yaml
 
 ArchitectureMode = Literal["hybrid_moe", "dense", "gqa_moe"]
 KernelBackend = Literal["auto", "portable", "pallas"]
+ComputeDtype = Literal["float32", "bfloat16", "float16"]
 
 _VALID_MODES: frozenset[str] = frozenset({"hybrid_moe", "dense", "gqa_moe"})
 _VALID_KERNEL_BACKENDS: frozenset[str] = frozenset({"auto", "portable", "pallas"})
+_VALID_COMPUTE_DTYPES: frozenset[str] = frozenset({"float32", "bfloat16", "float16"})
 
 
 @dataclass(frozen=True)
@@ -241,6 +243,8 @@ class LumenConfig:
     tie_embeddings: bool = True
     rms_norm_eps: float = 1e-6
     max_seq_len: int = 8192
+    compute_dtype: ComputeDtype = "float32"
+    remat_blocks: bool = False
     vision: VisionConfig = field(default_factory=VisionConfig)
     moe: MoEConfig = field(default_factory=MoEConfig)
     deltanet: DeltaNetConfig = field(default_factory=DeltaNetConfig)
@@ -285,6 +289,11 @@ class LumenConfig:
             raise ValueError(f"rms_norm_eps must be positive, got {self.rms_norm_eps}")
         if self.max_seq_len < 1:
             raise ValueError(f"max_seq_len must be >= 1, got {self.max_seq_len}")
+        if self.compute_dtype not in _VALID_COMPUTE_DTYPES:
+            raise ValueError(
+                f"compute_dtype must be one of {sorted(_VALID_COMPUTE_DTYPES)}, "
+                f"got {self.compute_dtype!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -339,6 +348,8 @@ def load_config(path: Path) -> LumenConfig:
             kwargs[key] = _parse_section(section_types[key], value, key)
         elif key == "arch_mode":
             kwargs[key] = cast(ArchitectureMode, value)
+        elif key == "compute_dtype":
+            kwargs[key] = cast(ComputeDtype, value)
         else:
             kwargs[key] = value
     return LumenConfig(**kwargs)

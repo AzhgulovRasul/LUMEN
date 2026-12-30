@@ -8,13 +8,21 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
-from lumen.config import LumenConfig
+from lumen.config import ComputeDtype, LumenConfig
 from lumen.model.deltanet import GatedDeltaNet
 from lumen.model.gqa import GQAAttention
 from lumen.model.moe import ModalityAwareMoE, SwiGLU
 from lumen.model.mtp import MTPHead
 from lumen.model.norm import RMSNorm
 from lumen.model.vision import NativeVisionStem
+
+
+def _resolve_jnp_dtype(name: ComputeDtype) -> jnp.dtype:
+    if name == "float16":
+        return jnp.dtype(jnp.float16)
+    if name == "bfloat16":
+        return jnp.dtype(jnp.bfloat16)
+    return jnp.dtype(jnp.float32)
 
 
 class LumenBlock(nnx.Module):
@@ -72,6 +80,28 @@ class LumenBlock(nnx.Module):
 
         x = x + self.ffn(normed)
         return x, None, jnp.asarray(0.0, dtype=jnp.float32)
+
+
+def _remat_block_call(
+    block_def: nnx.GraphDef[LumenBlock],
+    block_state: nnx.State,
+    x_in: jax.Array,
+    p_ids: jax.Array,
+    vis: jax.Array,
+    rb: jax.Array | None,
+    d_ids: jax.Array | None,
+) -> tuple[jax.Array, jax.Array | None, jax.Array]:
+    def _run_block(
+        bs: nnx.State,
+        x: jax.Array,
+        pos: jax.Array,
+        is_vis: jax.Array,
+        bias_in: jax.Array | None,
+        docs: jax.Array | None,
+    ) -> tuple[jax.Array, jax.Array | None, jax.Array]:
+        return nnx.merge(block_def, bs)(x, pos, is_vis, router_bias=bias_in, doc_ids=docs)
+
+    return jax.checkpoint(_run_block)(block_state, x_in, p_ids, vis, rb, d_ids)
 
 
 class LumenOutput(NamedTuple):
@@ -163,7 +193,12 @@ class LumenModel(nnx.Module):
 
         text_embeds = self.embed(input_ids)
         if images is not None and vision_slot_indices is not None:
-            encoded_imgs = jax.vmap(self.vision_stem.encode_batch)(images)
+            stem_images = (
+                images.astype(_resolve_jnp_dtype(self.cfg.compute_dtype))
+                if self.cfg.compute_dtype != "float32"
+                else images
+            )
+            encoded_imgs = jax.vmap(self.vision_stem.encode_batch)(stem_images)
             flat_vis = encoded_imgs.reshape(b, -1, self.cfg.d_model)
             safe_indices = jnp.clip(
                 vision_slot_indices.astype(jnp.int32), 0, flat_vis.shape[1] - 1
@@ -194,7 +229,15 @@ class LumenModel(nnx.Module):
                 moe_idx += 1
             else:
                 bias = None
-            h, loads, z_loss = block(h, pos_ids, is_vision, router_bias=bias, doc_ids=doc_ids)
+            if self.cfg.remat_blocks:
+                block_def, block_state = nnx.split(block)
+                h, loads, z_loss = _remat_block_call(
+                    block_def, block_state, h, pos_ids, is_vision, bias, doc_ids
+                )
+            else:
+                h, loads, z_loss = block(
+                    h, pos_ids, is_vision, router_bias=bias, doc_ids=doc_ids
+                )
             if loads is not None:
                 loads_list.append(loads)
             total_z_loss = total_z_loss + z_loss

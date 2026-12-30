@@ -24,6 +24,11 @@ from lumen.storage.base import StorageBackend
 from lumen.train.checkpoint import CheckpointConfig, CheckpointPayload, LumenCheckpointer
 from lumen.train.logging import MetricsLogger, compute_bpb
 from lumen.train.optimizer import build_optimizer
+from lumen.train.precision import (
+    DynamicLossScale,
+    cast_params_for_compute,
+    init_loss_scale,
+)
 from lumen.train.schedule import build_wsd_schedule
 from lumen.train.sharding import (
     MeshConfig,
@@ -31,6 +36,8 @@ from lumen.train.sharding import (
     get_batch_sharding,
     get_opt_state_sharding,
     get_param_sharding,
+    make_sharded_apply_updates_step,
+    make_sharded_microbatch_grad_step,
     make_sharded_train_step,
     shard_pytree,
 )
@@ -55,6 +62,7 @@ class RunConfig:
     max_steps: int
     batch_size: int
     seq_len: int
+    grad_accum_steps: int = 1
     stage: int = 1
     seed: int = 0
     log_every: int = 10
@@ -76,6 +84,8 @@ class RunConfig:
             raise ValueError(f"batch_size must be positive, got {self.batch_size}")
         if self.seq_len < 1:
             raise ValueError(f"seq_len must be positive, got {self.seq_len}")
+        if self.grad_accum_steps < 1:
+            raise ValueError(f"grad_accum_steps must be positive, got {self.grad_accum_steps}")
         if self.stage < 1:
             raise ValueError(f"stage must be positive, got {self.stage}")
         if self.log_every < 1:
@@ -130,7 +140,8 @@ def _make_sharded_eval_step(
         images: jax.Array | None,
         vision_slot_indices: jax.Array | None,
     ) -> jax.Array:
-        model = nnx.merge(model_def, params)
+        p_compute = cast_params_for_compute(params, cfg.compute_dtype)
+        model = nnx.merge(model_def, p_compute)
         output = model(
             input_ids,
             pos_ids,
@@ -333,17 +344,55 @@ class TrainingRunner:
             if router_biases is not None and router_bias_sharding is not None:
                 router_biases = shard_pytree(router_biases, router_bias_sharding)
 
-            step_fn = make_sharded_train_step(
-                model_def=model_def,
-                cfg=self.cfg,
-                tx=tx,
-                mesh=mesh,
-                param_sharding=param_sharding,
-                opt_state_sharding=opt_state_sharding,
-                router_bias_sharding=router_bias_sharding,
-                batch_sharding=batch_sharding,
-                donate=True,
+            use_microbatch_path = (
+                self.run_cfg.grad_accum_steps > 1 or self.cfg.compute_dtype == "float16"
             )
+            step_fn = (
+                None
+                if use_microbatch_path
+                else make_sharded_train_step(
+                    model_def=model_def,
+                    cfg=self.cfg,
+                    tx=tx,
+                    mesh=mesh,
+                    param_sharding=param_sharding,
+                    opt_state_sharding=opt_state_sharding,
+                    router_bias_sharding=router_bias_sharding,
+                    batch_sharding=batch_sharding,
+                    donate=True,
+                )
+            )
+            microbatch_grad_fn = (
+                make_sharded_microbatch_grad_step(
+                    model_def=model_def,
+                    cfg=self.cfg,
+                    mesh=mesh,
+                    param_sharding=param_sharding,
+                    router_bias_sharding=router_bias_sharding,
+                    batch_sharding=batch_sharding,
+                )
+                if use_microbatch_path
+                else None
+            )
+            apply_updates_fn = (
+                make_sharded_apply_updates_step(
+                    cfg=self.cfg,
+                    tx=tx,
+                    mesh=mesh,
+                    param_sharding=param_sharding,
+                    opt_state_sharding=opt_state_sharding,
+                    router_bias_sharding=router_bias_sharding,
+                    donate=True,
+                )
+                if use_microbatch_path
+                else None
+            )
+            replicated = NamedSharding(mesh, PartitionSpec())
+            init_ls = init_loss_scale(self.cfg.compute_dtype)
+            loss_scale: DynamicLossScale = jax.tree.map(
+                lambda x: jax.device_put(x, replicated), init_ls
+            )
+            inv_accum = jnp.asarray(1.0 / self.run_cfg.grad_accum_steps, dtype=jnp.float32)
             eval_step_fn = (
                 _make_sharded_eval_step(
                     model_def=model_def,
@@ -357,7 +406,9 @@ class TrainingRunner:
                 else None
             )
             step_flops = estimate_step_flops(
-                self.cfg, self.run_cfg.batch_size, self.run_cfg.seq_len
+                self.cfg,
+                self.run_cfg.batch_size * self.run_cfg.grad_accum_steps,
+                self.run_cfg.seq_len,
             )
             wsd_lr_scale = build_wsd_schedule(self.cfg.wsd, 1.0)
 
@@ -373,56 +424,155 @@ class TrainingRunner:
                     stopped_reason = "soft_timeout"
                     break
 
-                batch = self.loader.next_batch()
-                input_ids = jax.device_put(jnp.asarray(batch.input_ids), batch_sharding)
-                pos_ids = jax.device_put(jnp.asarray(batch.pos_ids), batch_sharding)
-                is_vision = jax.device_put(jnp.asarray(batch.is_vision), batch_sharding)
-                targets = jax.device_put(jnp.asarray(batch.targets), batch_sharding)
-                loss_mask = jax.device_put(jnp.asarray(batch.loss_mask), batch_sharding)
-                doc_ids = jax.device_put(jnp.asarray(batch.doc_ids), batch_sharding)
-                images = (
-                    jax.device_put(jnp.asarray(batch.images), batch_sharding)
-                    if batch.images is not None
-                    else None
-                )
-                vision_slot_indices = (
-                    jax.device_put(jnp.asarray(batch.vision_slot_indices), batch_sharding)
-                    if batch.vision_slot_indices is not None
-                    else None
-                )
+                if not use_microbatch_path and step_fn is not None:
+                    batch = self.loader.next_batch()
+                    input_ids = jax.device_put(jnp.asarray(batch.input_ids), batch_sharding)
+                    pos_ids = jax.device_put(jnp.asarray(batch.pos_ids), batch_sharding)
+                    is_vision = jax.device_put(jnp.asarray(batch.is_vision), batch_sharding)
+                    targets = jax.device_put(jnp.asarray(batch.targets), batch_sharding)
+                    loss_mask = jax.device_put(jnp.asarray(batch.loss_mask), batch_sharding)
+                    doc_ids = jax.device_put(jnp.asarray(batch.doc_ids), batch_sharding)
+                    images = (
+                        jax.device_put(jnp.asarray(batch.images), batch_sharding)
+                        if batch.images is not None
+                        else None
+                    )
+                    vision_slot_indices = (
+                        jax.device_put(jnp.asarray(batch.vision_slot_indices), batch_sharding)
+                        if batch.vision_slot_indices is not None
+                        else None
+                    )
 
-                params, opt_state, router_biases, step_metrics = step_fn(
-                    params,
-                    opt_state,
-                    router_biases,
-                    input_ids,
-                    pos_ids,
-                    is_vision,
-                    targets,
-                    loss_mask,
-                    doc_ids=doc_ids,
-                    images=images,
-                    vision_slot_indices=vision_slot_indices,
-                )
+                    params, opt_state, router_biases, step_metrics = step_fn(
+                        params,
+                        opt_state,
+                        router_biases,
+                        input_ids,
+                        pos_ids,
+                        is_vision,
+                        targets,
+                        loss_mask,
+                        doc_ids=doc_ids,
+                        images=images,
+                        vision_slot_indices=vision_slot_indices,
+                    )
+
+                    batch_tokens = int(batch.input_ids.size)
+                    num_bpb_tokens = int(np.sum(batch.loss_mask > 0.0))
+                    num_utf8_bytes = int(batch.num_utf8_bytes)
+                    total_loss_val = float(np.asarray(step_metrics.total_loss))
+                    ce_loss_val = float(np.asarray(step_metrics.ce_loss))
+                    mtp_loss_val = float(np.asarray(step_metrics.mtp_loss))
+                    z_loss_val = float(np.asarray(step_metrics.z_loss))
+                    grad_norm_val = float(np.asarray(step_metrics.grad_norm))
+                else:
+                    assert microbatch_grad_fn is not None and apply_updates_fn is not None
+                    accum_steps = self.run_cfg.grad_accum_steps
+                    acc_grads: nnx.State | None = None
+                    acc_loads: jax.Array | None = None
+                    acc_has_vision = jnp.asarray(False, dtype=jnp.bool_)
+                    sum_total_loss = 0.0
+                    sum_ce_loss = 0.0
+                    sum_mtp_loss = 0.0
+                    sum_z_loss = 0.0
+                    batch_tokens = 0
+                    num_bpb_tokens = 0
+                    num_utf8_bytes = 0
+
+                    for _ in range(accum_steps):
+                        batch = self.loader.next_batch()
+                        input_ids = jax.device_put(jnp.asarray(batch.input_ids), batch_sharding)
+                        pos_ids = jax.device_put(jnp.asarray(batch.pos_ids), batch_sharding)
+                        is_vision = jax.device_put(jnp.asarray(batch.is_vision), batch_sharding)
+                        targets = jax.device_put(jnp.asarray(batch.targets), batch_sharding)
+                        loss_mask = jax.device_put(jnp.asarray(batch.loss_mask), batch_sharding)
+                        doc_ids = jax.device_put(jnp.asarray(batch.doc_ids), batch_sharding)
+                        images = (
+                            jax.device_put(jnp.asarray(batch.images), batch_sharding)
+                            if batch.images is not None
+                            else None
+                        )
+                        vision_slot_indices = (
+                            jax.device_put(jnp.asarray(batch.vision_slot_indices), batch_sharding)
+                            if batch.vision_slot_indices is not None
+                            else None
+                        )
+
+                        mb_grads, mb_metrics, mb_loads, mb_has_vision = microbatch_grad_fn(
+                            params,
+                            router_biases,
+                            loss_scale,
+                            input_ids,
+                            pos_ids,
+                            is_vision,
+                            targets,
+                            loss_mask,
+                            doc_ids=doc_ids,
+                            images=images,
+                            vision_slot_indices=vision_slot_indices,
+                        )
+                        if acc_grads is None:
+                            acc_grads = mb_grads
+                        else:
+                            acc_grads = jax.tree.map(lambda a, b: a + b, acc_grads, mb_grads)
+                        if mb_loads is not None:
+                            acc_loads = mb_loads if acc_loads is None else acc_loads + mb_loads
+                        acc_has_vision = jnp.logical_or(acc_has_vision, mb_has_vision)
+
+                        sum_total_loss += float(np.asarray(mb_metrics["total_loss"]))
+                        sum_ce_loss += float(np.asarray(mb_metrics["ce_loss"]))
+                        sum_mtp_loss += float(np.asarray(mb_metrics["mtp_loss"]))
+                        sum_z_loss += float(np.asarray(mb_metrics["z_loss"]))
+                        batch_tokens += int(batch.input_ids.size)
+                        num_bpb_tokens += int(np.sum(batch.loss_mask > 0.0))
+                        num_utf8_bytes += int(batch.num_utf8_bytes)
+
+                    assert acc_grads is not None
+                    mean_grads = (
+                        jax.tree.map(lambda g: g * inv_accum, acc_grads)
+                        if accum_steps > 1
+                        else acc_grads
+                    )
+                    mean_loads = (
+                        acc_loads * inv_accum
+                        if acc_loads is not None and accum_steps > 1
+                        else acc_loads
+                    )
+
+                    (
+                        params,
+                        opt_state,
+                        router_biases,
+                        loss_scale,
+                        grad_norm_arr,
+                        _,
+                    ) = apply_updates_fn(
+                        params,
+                        opt_state,
+                        router_biases,
+                        mean_grads,
+                        mean_loads,
+                        acc_has_vision,
+                        loss_scale,
+                    )
+
+                    total_loss_val = sum_total_loss / accum_steps
+                    ce_loss_val = sum_ce_loss / accum_steps
+                    mtp_loss_val = sum_mtp_loss / accum_steps
+                    z_loss_val = sum_z_loss / accum_steps
+                    grad_norm_val = float(np.asarray(grad_norm_arr))
 
                 step += 1
-                batch_tokens = int(batch.input_ids.size)
                 tokens_seen += batch_tokens
                 session_tokens += batch_tokens
 
-                total_loss_val = float(np.asarray(step_metrics.total_loss))
-                ce_loss_val = float(np.asarray(step_metrics.ce_loss))
-                mtp_loss_val = float(np.asarray(step_metrics.mtp_loss))
-                z_loss_val = float(np.asarray(step_metrics.z_loss))
-                grad_norm_val = float(np.asarray(step_metrics.grad_norm))
                 last_clock_t = self._clock_fn()
                 last_elapsed_s = prior_elapsed_s + max(0.0, float(last_clock_t - start_t))
 
                 final_loss = total_loss_val
-                num_bpb_tokens = int(np.sum(batch.loss_mask > 0.0))
                 bpb_val: float | None = (
-                    compute_bpb(ce_loss_val, num_bpb_tokens, batch.num_utf8_bytes)
-                    if batch.num_utf8_bytes > 0
+                    compute_bpb(ce_loss_val, num_bpb_tokens, num_utf8_bytes)
+                    if num_utf8_bytes > 0
                     else None
                 )
                 final_bpb = bpb_val
@@ -440,6 +590,8 @@ class TrainingRunner:
                     "elapsed_s": last_elapsed_s,
                     "lr_scale": float(np.asarray(wsd_lr_scale(step))),
                 }
+                if self.cfg.compute_dtype == "float16":
+                    log_dict["loss_scale"] = float(np.asarray(loss_scale.scale))
                 if bpb_val is not None:
                     log_dict["bpb"] = bpb_val
 

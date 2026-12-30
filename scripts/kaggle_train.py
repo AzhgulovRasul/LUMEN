@@ -5,13 +5,13 @@ from __future__ import annotations
 import argparse
 import signal
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 
-from lumen.config import load_config
+from lumen.config import ComputeDtype, load_config
 from lumen.data import DeterministicMultimodalLoader, DeterministicTextLoader, load_manifest
 from lumen.storage.factory import StorageConfig, build_storage_backend
 from lumen.tokenizer import LumenTokenizer
@@ -75,6 +75,24 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Soft-timeout wall-clock budget in seconds (default: 40500 = 11h15m).",
     )
     parser.add_argument("--batch-size", type=int, required=True, help="Global batch size.")
+    parser.add_argument(
+        "--grad-accum-steps",
+        type=int,
+        default=1,
+        help="Number of microbatches to accumulate per optimizer step (default: 1).",
+    )
+    parser.add_argument(
+        "--compute-dtype",
+        choices=("float32", "bfloat16", "float16"),
+        default=None,
+        help="Optional compute dtype override (float32, bfloat16, float16).",
+    )
+    parser.add_argument(
+        "--remat",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Optional activation rematerialization override for transformer blocks.",
+    )
     parser.add_argument("--seq-len", type=int, required=True, help="Sequence length.")
     parser.add_argument("--fsdp", type=int, default=1, help="FSDP mesh axis size (0 = auto).")
     parser.add_argument("--ep", type=int, default=1, help="Expert parallelism mesh axis size.")
@@ -167,6 +185,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     cfg = load_config(args.config)
+    cfg_overrides: dict[str, Any] = {}
+    if args.compute_dtype is not None:
+        cfg_overrides["compute_dtype"] = cast(ComputeDtype, args.compute_dtype)
+    if args.remat is not None:
+        cfg_overrides["remat_blocks"] = bool(args.remat)
+    if cfg_overrides:
+        cfg = replace(cfg, **cfg_overrides)
+
     manifest = load_manifest(args.manifest)
     val_manifest = load_manifest(args.val_manifest) if args.val_manifest is not None else None
     canvas_hw = _parse_canvas_hw(args.canvas_hw)
@@ -179,6 +205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_cfg = RunConfig(
         max_steps=args.max_steps,
         batch_size=args.batch_size,
+        grad_accum_steps=args.grad_accum_steps,
         seq_len=args.seq_len,
         stage=args.stage,
         seed=args.seed,

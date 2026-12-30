@@ -19,6 +19,7 @@ from jax.sharding import NamedSharding, PartitionSpec
 from lumen.analysis.flops import estimate_step_flops
 from lumen.config import (
     AttentionConfig,
+    ComputeDtype,
     DeltaNetConfig,
     KernelBackend,
     LumenConfig,
@@ -35,6 +36,7 @@ from lumen.model.kernels import (
 )
 from lumen.model.lumen import LumenModel
 from lumen.train.optimizer import build_optimizer
+from lumen.train.precision import resolve_compute_dtype
 from lumen.train.sharding import (
     MeshConfig,
     create_device_mesh,
@@ -46,15 +48,12 @@ from lumen.train.sharding import (
 )
 
 TPU_V5E8_PEAK_BF16_FLOPS_PER_S = 1.576e15
-DTypeName = Literal["bfloat16", "float32"]
+GPU_T4X2_PEAK_FP16_FLOPS_PER_S = 130.0e12
+DTypeName = ComputeDtype
 
 
 def _resolve_dtype(name: DTypeName) -> Any:
-    if name == "bfloat16":
-        return jnp.bfloat16
-    if name == "float32":
-        return jnp.float32
-    raise ValueError(f"Unsupported dtype {name!r}")
+    return resolve_compute_dtype(name)
 
 
 def _check_gqa_attention(
@@ -145,6 +144,7 @@ def _check_sharded_train_step(
     seq_len: int,
     dtype_name: DTypeName,
     effective_backend: Literal["portable", "pallas"],
+    remat: bool = False,
 ) -> dict[str, Any]:
     num_devices = len(jax.devices())
     batch_size = max(2, num_devices)
@@ -157,6 +157,8 @@ def _check_sharded_train_step(
         gqa_interval=4,
         tie_embeddings=True,
         max_seq_len=max(seq_len, 256),
+        compute_dtype=dtype_name,
+        remat_blocks=remat,
         vision=VisionConfig(patch_size=16, merge_size=2, max_tokens=64, in_channels=3),
         moe=MoEConfig(
             num_routed_experts=4,
@@ -230,7 +232,7 @@ def _check_sharded_train_step(
     doc_ids = jax.device_put(doc_ids, batch_sharding)
 
     t0 = time.perf_counter()
-    _, _, _, metrics = step_fn(
+    params, opt_state, router_biases, cold_metrics = step_fn(
         params,
         opt_state,
         router_biases,
@@ -241,38 +243,68 @@ def _check_sharded_train_step(
         loss_mask,
         doc_ids=doc_ids,
     )
-    total_loss_arr = jax.block_until_ready(metrics.total_loss)
-    grad_norm_arr = jax.block_until_ready(metrics.grad_norm)
-    elapsed_s = max(time.perf_counter() - t0, 1e-9)
+    cold_loss_arr = jax.block_until_ready(cold_metrics.total_loss)
+    cold_gnorm_arr = jax.block_until_ready(cold_metrics.grad_norm)
+    cold_elapsed_s = max(time.perf_counter() - t0, 1e-9)
 
+    t1 = time.perf_counter()
+    params, opt_state, router_biases, warm_metrics = step_fn(
+        params,
+        opt_state,
+        router_biases,
+        input_ids,
+        pos_ids,
+        is_vision,
+        targets,
+        loss_mask,
+        doc_ids=doc_ids,
+    )
+    total_loss_arr = jax.block_until_ready(warm_metrics.total_loss)
+    grad_norm_arr = jax.block_until_ready(warm_metrics.grad_norm)
+    steady_elapsed_s = max(time.perf_counter() - t1, 1e-9)
+
+    cold_loss = float(np.asarray(cold_loss_arr))
+    cold_gnorm = float(np.asarray(cold_gnorm_arr))
     total_loss = float(np.asarray(total_loss_arr))
     grad_norm = float(np.asarray(grad_norm_arr))
-    all_finite = math.isfinite(total_loss) and math.isfinite(grad_norm)
+    all_finite = (
+        math.isfinite(cold_loss)
+        and math.isfinite(cold_gnorm)
+        and math.isfinite(total_loss)
+        and math.isfinite(grad_norm)
+    )
 
     tokens_per_step = batch_size * seq_len
-    tok_per_s = tokens_per_step / elapsed_s
+    tok_per_s = tokens_per_step / cold_elapsed_s
+    steady_tok_per_s = tokens_per_step / steady_elapsed_s
     step_flops = estimate_step_flops(cfg, batch_size, seq_len)
-    mfu_tpu_v5e8 = (step_flops / elapsed_s) / TPU_V5E8_PEAK_BF16_FLOPS_PER_S
+    mfu_gpu_t4x2 = (step_flops / steady_elapsed_s) / GPU_T4X2_PEAK_FP16_FLOPS_PER_S
+    mfu_tpu_v5e8 = (step_flops / steady_elapsed_s) / TPU_V5E8_PEAK_BF16_FLOPS_PER_S
 
-    cold_step_ms = float(elapsed_s * 1000.0)
+    cold_step_ms = float(cold_elapsed_s * 1000.0)
+    steady_step_ms = float(steady_elapsed_s * 1000.0)
     return {
         "passed": all_finite,
         "all_finite": all_finite,
         "batch_size": batch_size,
         "seq_len": seq_len,
-        "dtype": "float32",
+        "dtype": dtype_name,
         "params_dtype": "float32",
-        "compute_dtype": "float32",
+        "compute_dtype": dtype_name,
         "requested_dtype": dtype_name,
+        "remat_blocks": remat,
         "mesh_fsdp": int(mesh.shape["fsdp"]),
         "mesh_ep": int(mesh.shape["ep"]),
         "total_loss": total_loss,
         "grad_norm": grad_norm,
         "latency_ms": cold_step_ms,
         "cold_step_ms": cold_step_ms,
+        "steady_step_ms": steady_step_ms,
         "includes_jit_compile": True,
         "tok_per_s": float(tok_per_s),
+        "steady_tok_per_s": float(steady_tok_per_s),
         "step_flops": float(step_flops),
+        "mfu_gpu_t4x2": float(mfu_gpu_t4x2),
         "mfu_tpu_v5e8": float(mfu_tpu_v5e8),
     }
 
@@ -282,6 +314,7 @@ def run_smoke_check(
     backend: KernelBackend = "auto",
     dtype: DTypeName = "bfloat16",
     seq_len: int = 256,
+    remat: bool = False,
 ) -> dict[str, Any]:
     """Run SplashAttention, MXU DeltaNet, and sharded FSDP+EP smoke checks."""
     if seq_len <= 0:
@@ -317,6 +350,7 @@ def run_smoke_check(
             seq_len=seq_len,
             dtype_name=dtype,
             effective_backend=effective_backend,
+            remat=remat,
         ),
     }
     all_passed = all(bool(item["passed"]) for item in checks.values())
@@ -327,6 +361,7 @@ def run_smoke_check(
         "jax_backend": jax_backend,
         "num_devices": len(jax.devices()),
         "dtype": dtype,
+        "remat": remat,
         "seq_len": seq_len,
         "checks": checks,
     }
@@ -334,7 +369,7 @@ def run_smoke_check(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run TPU v5e-8 smoke checks for LUMEN kernels and sharded training."
+        description="Run TPU v5e-8 / GPU T4 x2 smoke checks for LUMEN kernels and sharded training."
     )
     parser.add_argument(
         "--backend",
@@ -344,9 +379,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dtype",
-        choices=("bfloat16", "float32"),
+        choices=("bfloat16", "float16", "float32"),
         default="bfloat16",
-        help="Target activation dtype for kernel checks (default: bfloat16).",
+        help="Target compute/activation dtype for kernel and step checks (default: bfloat16).",
+    )
+    parser.add_argument(
+        "--remat",
+        action="store_true",
+        help="Enable activation rematerialization (jax.checkpoint) on transformer blocks.",
     )
     parser.add_argument(
         "--seq-len",
@@ -369,6 +409,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         backend=cast(KernelBackend, args.backend),
         dtype=cast(DTypeName, args.dtype),
         seq_len=args.seq_len,
+        remat=bool(args.remat),
     )
     if args.output_json is not None:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
@@ -378,14 +419,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         f"[smoke] {status} jax_backend={report['jax_backend']} "
         f"devices={report['num_devices']} backend={report['backend_effective']} "
-        f"dtype={report['dtype']} seq_len={report['seq_len']}"
+        f"dtype={report['dtype']} remat={report['remat']} seq_len={report['seq_len']}"
     )
     for name, item in report["checks"].items():
         extra = ""
         if name == "sharded_train_step":
             extra = (
                 f" loss={item['total_loss']:.4f} grad_norm={item['grad_norm']:.4f}"
-                f" tok/s={item['tok_per_s']:.1f} mfu_v5e8={item['mfu_tpu_v5e8']:.6f}"
+                f" steady_ms={item['steady_step_ms']:.1f}"
+                f" steady_tok/s={item['steady_tok_per_s']:.1f}"
+                f" mfu_t4x2={item['mfu_gpu_t4x2']:.4f}"
+                f" mfu_v5e8={item['mfu_tpu_v5e8']:.6f}"
             )
         mark = "OK" if item["passed"] else "FAIL"
         print(f"  - {name}: {mark} ({item['latency_ms']:.1f} ms){extra}")
