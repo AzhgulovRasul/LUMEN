@@ -227,6 +227,25 @@ def shard_pytree(tree: Any, sharding_tree: Any) -> Any:
     return jax.tree.map(jax.device_put, tree, sharding_tree)
 
 
+def _is_ddp_shard_map_eligible(
+    mesh: Mesh,
+    param_sharding: Any,
+    batch_sharding: NamedSharding,
+) -> bool:
+    """Return True iff the mesh and shardings represent multi-device pure DDP."""
+    fsdp_size, ep_size = _validate_mesh_axes(mesh)
+    if ep_size != 1 or fsdp_size < 2:
+        return False
+    if batch_sharding.spec != PartitionSpec("fsdp"):
+        return False
+    sharding_leaves = [
+        leaf for leaf in jax.tree.leaves(param_sharding) if isinstance(leaf, NamedSharding)
+    ]
+    return len(sharding_leaves) > 0 and all(
+        leaf.spec == PartitionSpec() for leaf in sharding_leaves
+    )
+
+
 def _select_if_finite(candidate: Any, old: Any, grads_finite: jax.Array) -> Any:
     """Branchlessly keep ``old`` leaves when ``~grads_finite``."""
 
@@ -255,6 +274,7 @@ def make_sharded_train_step(
     replicated = NamedSharding(mesh, PartitionSpec())
     has_moe = cfg.arch_mode != "dense" and cfg.num_layers > 1
     use_fp16_scale = cfg.compute_dtype == "float16"
+    use_ddp_shard_map = _is_ddp_shard_map_eligible(mesh, param_sharding, batch_sharding)
     static_ls = init_loss_scale(cfg.compute_dtype, initial_scale=1024.0)
     compiled_cache: dict[
         tuple[bool, bool, bool, bool, bool],
@@ -275,37 +295,132 @@ def make_sharded_train_step(
         images: jax.Array | None,
         vision_slot_indices: jax.Array | None,
     ) -> tuple[nnx.State, optax.OptState, jax.Array | None, TrainStepMetrics]:
-        def loss_fn(
-            p: nnx.State,
-        ) -> tuple[jax.Array, tuple[dict[str, jax.Array], jax.Array | None]]:
-            p_compute = cast_params_for_compute(p, cfg.compute_dtype)
-            model = nnx.merge(model_def, p_compute)
-            output = model(
+        if use_ddp_shard_map:
+            rep_spec = PartitionSpec()
+            batch_spec = PartitionSpec("fsdp")
+            in_specs: tuple[Any, ...] = (
+                rep_spec,
+                rep_spec if router_biases is not None else None,
+                batch_spec,
+                batch_spec,
+                batch_spec,
+                batch_spec,
+                batch_spec,
+                batch_spec if vision_embeds is not None else None,
+                batch_spec if doc_ids is not None else None,
+                batch_spec if images is not None else None,
+                batch_spec if vision_slot_indices is not None else None,
+            )
+            out_specs: tuple[Any, ...] = (
+                rep_spec,
+                rep_spec,
+                rep_spec if has_moe else None,
+                rep_spec,
+            )
+
+            def _local_grad_step(
+                local_params: nnx.State,
+                local_router_biases: jax.Array | None,
+                local_input_ids: jax.Array,
+                local_pos_ids: jax.Array,
+                local_is_vision: jax.Array,
+                local_targets: jax.Array,
+                local_loss_mask: jax.Array,
+                local_vision_embeds: jax.Array | None,
+                local_doc_ids: jax.Array | None,
+                local_images: jax.Array | None,
+                local_vision_slot_indices: jax.Array | None,
+            ) -> tuple[nnx.State, dict[str, jax.Array], jax.Array | None, jax.Array]:
+                def loss_fn(
+                    p: nnx.State,
+                ) -> tuple[jax.Array, tuple[dict[str, jax.Array], jax.Array | None]]:
+                    p_compute = cast_params_for_compute(p, cfg.compute_dtype)
+                    model = nnx.merge(model_def, p_compute)
+                    output = model(
+                        local_input_ids,
+                        local_pos_ids,
+                        local_is_vision,
+                        router_biases=local_router_biases,
+                        vision_embeds=local_vision_embeds,
+                        doc_ids=local_doc_ids,
+                        images=local_images,
+                        vision_slot_indices=local_vision_slot_indices,
+                    )
+                    total_loss, local_metrics = compute_lumen_loss(
+                        output, local_targets, local_loss_mask, cfg, doc_ids=local_doc_ids
+                    )
+                    opt_loss = scale_loss(total_loss, static_ls) if use_fp16_scale else total_loss
+                    return opt_loss, (local_metrics, output.expert_loads)
+
+                (_, (local_loss_metrics, local_expert_loads)), raw_grads = jax.value_and_grad(
+                    loss_fn, has_aux=True
+                )(local_params)
+                local_grads = unscale_grads(raw_grads, static_ls) if use_fp16_scale else raw_grads
+                synced_grads = jax.lax.pmean(local_grads, "fsdp")
+                synced_metrics = jax.lax.pmean(local_loss_metrics, "fsdp")
+                synced_loads = (
+                    None
+                    if local_expert_loads is None
+                    else jax.lax.pmean(local_expert_loads, "fsdp")
+                )
+                local_has_vis = jnp.any(local_is_vision.astype(jnp.bool_))
+                synced_has_vis = jax.lax.pmax(
+                    local_has_vis.astype(jnp.int32), "fsdp"
+                ).astype(jnp.bool_)
+                return synced_grads, synced_metrics, synced_loads, synced_has_vis
+
+            grads, loss_metrics, expert_loads, has_vision = jax.shard_map(
+                _local_grad_step,
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=out_specs,
+                check_vma=False,
+            )(
+                params,
+                router_biases,
                 input_ids,
                 pos_ids,
                 is_vision,
-                router_biases=router_biases,
-                vision_embeds=vision_embeds,
-                doc_ids=doc_ids,
-                images=images,
-                vision_slot_indices=vision_slot_indices,
+                targets,
+                loss_mask,
+                vision_embeds,
+                doc_ids,
+                images,
+                vision_slot_indices,
             )
-            total_loss, loss_metrics = compute_lumen_loss(
-                output, targets, loss_mask, cfg, doc_ids=doc_ids
-            )
-            opt_loss = scale_loss(total_loss, static_ls) if use_fp16_scale else total_loss
-            return opt_loss, (loss_metrics, output.expert_loads)
+        else:
+            def loss_fn(
+                p: nnx.State,
+            ) -> tuple[jax.Array, tuple[dict[str, jax.Array], jax.Array | None]]:
+                p_compute = cast_params_for_compute(p, cfg.compute_dtype)
+                model = nnx.merge(model_def, p_compute)
+                output = model(
+                    input_ids,
+                    pos_ids,
+                    is_vision,
+                    router_biases=router_biases,
+                    vision_embeds=vision_embeds,
+                    doc_ids=doc_ids,
+                    images=images,
+                    vision_slot_indices=vision_slot_indices,
+                )
+                total_loss, local_loss_metrics = compute_lumen_loss(
+                    output, targets, loss_mask, cfg, doc_ids=doc_ids
+                )
+                opt_loss = scale_loss(total_loss, static_ls) if use_fp16_scale else total_loss
+                return opt_loss, (local_loss_metrics, output.expert_loads)
 
-        (_, (loss_metrics, expert_loads)), raw_grads = jax.value_and_grad(loss_fn, has_aux=True)(
-            params
-        )
-        grads = unscale_grads(raw_grads, static_ls) if use_fp16_scale else raw_grads
+            (_, (loss_metrics, expert_loads)), raw_grads = jax.value_and_grad(
+                loss_fn, has_aux=True
+            )(params)
+            grads = unscale_grads(raw_grads, static_ls) if use_fp16_scale else raw_grads
+            has_vision = jnp.any(is_vision.astype(jnp.bool_))
+
         grad_norm = optax.tree.norm(grads)
 
         updates, candidate_opt_state = tx.update(grads, opt_state, params)
         candidate_params = optax.apply_updates(params, updates)
 
-        has_vision = jnp.any(is_vision.astype(jnp.bool_))
         new_params = _freeze_vision_leaves(candidate_params, params, has_vision)
         new_opt_state = _freeze_vision_leaves(candidate_opt_state, opt_state, has_vision)
 
@@ -445,6 +560,7 @@ def make_sharded_microbatch_grad_step(
     replicated = NamedSharding(mesh, PartitionSpec())
     has_moe = cfg.arch_mode != "dense" and cfg.num_layers > 1
     use_fp16_scale = cfg.compute_dtype == "float16"
+    use_ddp_shard_map = _is_ddp_shard_map_eligible(mesh, param_sharding, batch_sharding)
     compiled_cache: dict[
         tuple[bool, bool, bool, bool, bool],
         Callable[..., tuple[nnx.State, dict[str, jax.Array], jax.Array | None, jax.Array]],
@@ -464,6 +580,117 @@ def make_sharded_microbatch_grad_step(
         images: jax.Array | None,
         vision_slot_indices: jax.Array | None,
     ) -> tuple[nnx.State, dict[str, jax.Array], jax.Array | None, jax.Array]:
+        if use_ddp_shard_map:
+            rep_spec = PartitionSpec()
+            batch_spec = PartitionSpec("fsdp")
+            in_specs: tuple[Any, ...] = (
+                rep_spec,
+                rep_spec if router_biases is not None else None,
+                rep_spec,
+                batch_spec,
+                batch_spec,
+                batch_spec,
+                batch_spec,
+                batch_spec,
+                batch_spec if vision_embeds is not None else None,
+                batch_spec if doc_ids is not None else None,
+                batch_spec if images is not None else None,
+                batch_spec if vision_slot_indices is not None else None,
+            )
+            out_specs: tuple[Any, ...] = (
+                rep_spec,
+                rep_spec,
+                rep_spec if has_moe else None,
+                rep_spec,
+            )
+
+            def _local_microbatch(
+                local_params: nnx.State,
+                local_router_biases: jax.Array | None,
+                local_loss_scale: DynamicLossScale,
+                local_input_ids: jax.Array,
+                local_pos_ids: jax.Array,
+                local_is_vision: jax.Array,
+                local_targets: jax.Array,
+                local_loss_mask: jax.Array,
+                local_vision_embeds: jax.Array | None,
+                local_doc_ids: jax.Array | None,
+                local_images: jax.Array | None,
+                local_vision_slot_indices: jax.Array | None,
+            ) -> tuple[nnx.State, dict[str, jax.Array], jax.Array | None, jax.Array]:
+                def loss_fn(
+                    p: nnx.State,
+                ) -> tuple[jax.Array, tuple[dict[str, jax.Array], jax.Array | None]]:
+                    p_compute = cast_params_for_compute(p, cfg.compute_dtype)
+                    model = nnx.merge(model_def, p_compute)
+                    output = model(
+                        local_input_ids,
+                        local_pos_ids,
+                        local_is_vision,
+                        router_biases=local_router_biases,
+                        vision_embeds=local_vision_embeds,
+                        doc_ids=local_doc_ids,
+                        images=local_images,
+                        vision_slot_indices=local_vision_slot_indices,
+                    )
+                    total_loss, local_metrics = compute_lumen_loss(
+                        output, local_targets, local_loss_mask, cfg, doc_ids=local_doc_ids
+                    )
+                    opt_loss = (
+                        scale_loss(total_loss, local_loss_scale)
+                        if use_fp16_scale
+                        else total_loss
+                    )
+                    return opt_loss, (local_metrics, output.expert_loads)
+
+                (_, (local_loss_metrics, local_expert_loads)), raw_grads = jax.value_and_grad(
+                    loss_fn, has_aux=True
+                )(local_params)
+                if use_fp16_scale:
+                    local_grads_f32 = unscale_grads(raw_grads, local_loss_scale)
+                else:
+                    local_grads_f32 = jax.tree.map(
+                        lambda x: (
+                            x.astype(jnp.float32)
+                            if isinstance(x, jax.Array) and jnp.issubdtype(x.dtype, jnp.floating)
+                            else x
+                        ),
+                        raw_grads,
+                    )
+                synced_grads = jax.lax.pmean(local_grads_f32, "fsdp")
+                synced_metrics = jax.lax.pmean(local_loss_metrics, "fsdp")
+                synced_loads = (
+                    None
+                    if local_expert_loads is None
+                    else jax.lax.pmean(local_expert_loads, "fsdp")
+                )
+                local_has_vis = jnp.any(local_is_vision.astype(jnp.bool_))
+                synced_has_vis = jax.lax.pmax(
+                    local_has_vis.astype(jnp.int32), "fsdp"
+                ).astype(jnp.bool_)
+                return synced_grads, synced_metrics, synced_loads, synced_has_vis
+
+            return jax.shard_map(
+                _local_microbatch,
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=out_specs,
+                check_vma=False,
+            )(
+                params,
+                router_biases,
+                loss_scale,
+                input_ids,
+                pos_ids,
+                is_vision,
+                targets,
+                loss_mask,
+                vision_embeds,
+                doc_ids,
+                images,
+                vision_slot_indices,
+            )
+
         def loss_fn(
             p: nnx.State,
         ) -> tuple[jax.Array, tuple[dict[str, jax.Array], jax.Array | None]]:

@@ -843,64 +843,266 @@ def test_ddp_sharding_mode_replicates_params_and_matches_fsdp() -> None:
     assert max_param_diff < 1e-5, f"DDP vs FSDP param diff too large: {max_param_diff}"
 
 
-def test_moe_vmap_preserves_batch_sharding_across_two_devices() -> None:
+def test_ddp_shard_map_matches_single_device_across_two_devices() -> None:
     code = """
+import math
 import jax
 import jax.numpy as jnp
 from flax import nnx
 from jax.sharding import NamedSharding, PartitionSpec
-from lumen.config import AttentionConfig, DeltaNetConfig, LumenConfig, MoEConfig, MTPConfig, OptimizerConfig, VisionConfig, WSDConfig
-from lumen.model.moe import ModalityAwareMoE
-from lumen.train.sharding import MeshConfig, create_device_mesh, get_batch_sharding, get_param_sharding, shard_pytree
+from lumen.config import (
+    AttentionConfig,
+    DeltaNetConfig,
+    LumenConfig,
+    MoEConfig,
+    MTPConfig,
+    OptimizerConfig,
+    VisionConfig,
+    WSDConfig,
+)
+from lumen.model.lumen import LumenModel
+from lumen.train.optimizer import build_optimizer
+from lumen.train.precision import init_loss_scale
+from lumen.train.sharding import (
+    MeshConfig,
+    _is_ddp_shard_map_eligible,
+    create_device_mesh,
+    get_batch_sharding,
+    get_opt_state_sharding,
+    get_param_sharding,
+    make_sharded_apply_updates_step,
+    make_sharded_microbatch_grad_step,
+    make_sharded_train_step,
+    shard_pytree,
+)
+from lumen.train.step import make_train_step
 
 assert len(jax.devices()) == 2, f"Expected 2 CPU devices, got {len(jax.devices())}"
-cfg = LumenConfig(
-    name="moe-vmap-sharding-test",
-    arch_mode="hybrid_moe",
-    vocab_size=256,
-    d_model=64,
-    num_layers=4,
-    gqa_interval=4,
-    tie_embeddings=True,
-    max_seq_len=64,
-    vision=VisionConfig(patch_size=16, merge_size=2, max_tokens=64, in_channels=3),
-    moe=MoEConfig(
-        num_routed_experts=4,
-        num_shared_text_experts=1,
-        num_shared_vision_experts=1,
-        top_k=2,
-        d_ff_exp=32,
-        d_ff_dense=64,
-    ),
-    deltanet=DeltaNetConfig(num_heads=4, chunk_size=8, conv_kernel_size=4),
-    attention=AttentionConfig(num_heads=4, num_kv_heads=2),
-    mtp=MTPConfig(num_steps=2, loss_weight=0.3),
-    wsd=WSDConfig(warmup_steps=4, stable_steps=20, decay_steps=4, min_lr_ratio=0.1),
-    optimizer=OptimizerConfig(use_muon=True),
+
+def make_cfg(compute_dtype: str) -> LumenConfig:
+    return LumenConfig(
+        name="ddp-shard-map-test",
+        arch_mode="hybrid_moe",
+        vocab_size=256,
+        d_model=64,
+        num_layers=4,
+        gqa_interval=4,
+        tie_embeddings=True,
+        max_seq_len=64,
+        compute_dtype=compute_dtype,
+        vision=VisionConfig(patch_size=16, merge_size=2, max_tokens=64, in_channels=3),
+        moe=MoEConfig(
+            num_routed_experts=4,
+            num_shared_text_experts=1,
+            num_shared_vision_experts=1,
+            top_k=2,
+            d_ff_exp=32,
+            d_ff_dense=64,
+        ),
+        deltanet=DeltaNetConfig(num_heads=4, chunk_size=8, conv_kernel_size=4),
+        attention=AttentionConfig(num_heads=4, num_kv_heads=2),
+        mtp=MTPConfig(num_steps=2, loss_weight=0.3),
+        wsd=WSDConfig(warmup_steps=4, stable_steps=20, decay_steps=4, min_lr_ratio=0.1),
+        optimizer=OptimizerConfig(use_muon=True),
+    )
+
+cfg_f32 = make_cfg("float32")
+mesh_ddp = create_device_mesh(MeshConfig(fsdp=0, ep=1, sharding_mode="ddp"))
+mesh_ep2 = create_device_mesh(MeshConfig(fsdp=0, ep=2, sharding_mode="fsdp"))
+mesh_1dev = create_device_mesh(MeshConfig(fsdp=1, ep=1, sharding_mode="ddp"), devices=jax.devices()[:1])
+
+model = LumenModel(cfg_f32, rngs=nnx.Rngs(19))
+model_def, params_init = nnx.split(model)
+tx = build_optimizer(cfg_f32, params_init)
+opt_state_init = tx.init(params_init)
+biases_init = jnp.zeros((model.num_moe_layers, cfg_f32.moe.num_routed_experts), dtype=jnp.float32)
+
+p_sh_ddp = get_param_sharding(params_init, mesh_ddp, sharding_mode="ddp")
+p_sh_fsdp = get_param_sharding(params_init, mesh_ddp, sharding_mode="fsdp")
+p_sh_ep2 = get_param_sharding(params_init, mesh_ep2, sharding_mode="fsdp")
+p_sh_1dev = get_param_sharding(params_init, mesh_1dev, sharding_mode="ddp")
+
+b_sh_ddp = get_batch_sharding(mesh_ddp, batch_size=4)
+b_sh_rep = NamedSharding(mesh_ddp, PartitionSpec())
+b_sh_1dev = get_batch_sharding(mesh_1dev, batch_size=4)
+b_sh_ep2 = get_batch_sharding(mesh_ep2, batch_size=4)
+
+assert _is_ddp_shard_map_eligible(mesh_ddp, p_sh_ddp, b_sh_ddp) is True
+assert _is_ddp_shard_map_eligible(mesh_ddp, p_sh_fsdp, b_sh_ddp) is False
+assert _is_ddp_shard_map_eligible(mesh_ddp, p_sh_ddp, b_sh_rep) is False
+assert _is_ddp_shard_map_eligible(mesh_1dev, p_sh_1dev, b_sh_1dev) is False
+assert _is_ddp_shard_map_eligible(mesh_ep2, p_sh_ep2, b_sh_ep2) is False
+
+# Synthetic batch (B=4, T=16)
+tokens = jax.random.randint(jax.random.key(77), (4, 16), minval=1, maxval=256, dtype=jnp.int32)
+pos_1d = jnp.arange(16, dtype=jnp.int32)[None, :, None]
+pos_ids = jnp.broadcast_to(pos_1d, (4, 16, 2))
+is_vision = jnp.zeros((4, 16), dtype=jnp.bool_)
+loss_mask = jnp.ones((4, 16), dtype=jnp.float32)
+doc_ids = jnp.zeros((4, 16), dtype=jnp.int32)
+
+# Reference single-device make_train_step
+ref_step = make_train_step(model_def, cfg_f32, tx)
+ref_params, _, ref_biases, ref_metrics = ref_step(
+    params_init,
+    opt_state_init,
+    biases_init,
+    tokens,
+    pos_ids,
+    is_vision,
+    tokens,
+    loss_mask,
+    doc_ids=doc_ids,
 )
-mesh = create_device_mesh(MeshConfig(fsdp=0, ep=1, sharding_mode="ddp"))
-moe = ModalityAwareMoE(cfg, rngs=nnx.Rngs(7))
-model_def, params = nnx.split(moe)
-param_sharding = get_param_sharding(params, mesh, sharding_mode="ddp")
-params = shard_pytree(params, param_sharding)
 
-batch_sharding = get_batch_sharding(mesh, batch_size=4)
-replicated = NamedSharding(mesh, PartitionSpec())
+# 1. make_sharded_train_step under 2-device DDP
+o_sh_ddp = get_opt_state_sharding(opt_state_init, p_sh_ddp, mesh_ddp)
+r_sh_ddp = NamedSharding(mesh_ddp, PartitionSpec())
 
-x = jax.device_put(jax.random.normal(jax.random.key(0), (4, 16, 64), dtype=jnp.float32), batch_sharding)
-is_vis = jax.device_put(jnp.zeros((4, 16), dtype=jnp.bool_), batch_sharding)
-bias = jax.device_put(jnp.zeros((4,), dtype=jnp.float32), replicated)
+ddp_step = make_sharded_train_step(
+    model_def=model_def,
+    cfg=cfg_f32,
+    tx=tx,
+    mesh=mesh_ddp,
+    param_sharding=p_sh_ddp,
+    opt_state_sharding=o_sh_ddp,
+    router_bias_sharding=r_sh_ddp,
+    batch_sharding=b_sh_ddp,
+    donate=False,
+)
 
-@jax.jit
-def run_moe(p, x_in, vis_in, b_in):
-    return nnx.merge(model_def, p)(x_in, vis_in, b_in)
+sh_tokens = jax.device_put(tokens, b_sh_ddp)
+sh_pos = jax.device_put(pos_ids, b_sh_ddp)
+sh_vis = jax.device_put(is_vision, b_sh_ddp)
+sh_mask = jax.device_put(loss_mask, b_sh_ddp)
+sh_doc = jax.device_put(doc_ids, b_sh_ddp)
 
-out = run_moe(params, x, is_vis, bias)
-spec = out.hidden.sharding.spec
-assert len(spec) >= 1 and spec[0] == "fsdp", f"Expected batch axis sharded on 'fsdp', got {out.hidden.sharding}"
-assert out.hidden.shape == (4, 16, 64)
-assert bool(jnp.all(jnp.isfinite(out.hidden)))
-print("SHARDING_OK", spec)
+ddp_params, _, ddp_biases, ddp_metrics = ddp_step(
+    shard_pytree(params_init, p_sh_ddp),
+    shard_pytree(opt_state_init, o_sh_ddp),
+    shard_pytree(biases_init, r_sh_ddp),
+    sh_tokens,
+    sh_pos,
+    sh_vis,
+    sh_tokens,
+    sh_mask,
+    doc_ids=sh_doc,
+)
+
+loss_diff = abs(float(ddp_metrics.total_loss) - float(ref_metrics.total_loss))
+assert loss_diff < 1e-5, f"DDP train_step loss diff={loss_diff}"
+param_diff = max(
+    float(jnp.max(jnp.abs(a - b)))
+    for a, b in zip(jax.tree.leaves(ddp_params), jax.tree.leaves(ref_params), strict=True)
+)
+assert param_diff < 1e-5, f"DDP train_step param diff={param_diff}"
+assert ddp_biases is not None and ref_biases is not None
+bias_diff = float(jnp.max(jnp.abs(ddp_biases - ref_biases)))
+assert bias_diff < 1e-5, f"DDP train_step router_bias diff={bias_diff}"
+
+# 2a. make_sharded_microbatch_grad_step + make_sharded_apply_updates_step (float32 parity)
+micro_f32 = make_sharded_microbatch_grad_step(
+    model_def=model_def,
+    cfg=cfg_f32,
+    mesh=mesh_ddp,
+    param_sharding=p_sh_ddp,
+    router_bias_sharding=r_sh_ddp,
+    batch_sharding=b_sh_ddp,
+)
+apply_f32 = make_sharded_apply_updates_step(
+    cfg=cfg_f32,
+    tx=tx,
+    mesh=mesh_ddp,
+    param_sharding=p_sh_ddp,
+    opt_state_sharding=o_sh_ddp,
+    router_bias_sharding=r_sh_ddp,
+)
+ls_f32 = jax.device_put(init_loss_scale("float32"), r_sh_ddp)
+grads_f32, loss_metrics_f32, loads_f32, has_vis_f32 = micro_f32(
+    shard_pytree(params_init, p_sh_ddp),
+    shard_pytree(biases_init, r_sh_ddp),
+    ls_f32,
+    sh_tokens,
+    sh_pos,
+    sh_vis,
+    sh_tokens,
+    sh_mask,
+    doc_ids=sh_doc,
+)
+mb_params, _, mb_biases, _, mb_gnorm, mb_finite = apply_f32(
+    shard_pytree(params_init, p_sh_ddp),
+    shard_pytree(opt_state_init, o_sh_ddp),
+    shard_pytree(biases_init, r_sh_ddp),
+    grads_f32,
+    loads_f32,
+    has_vis_f32,
+    ls_f32,
+)
+assert bool(mb_finite) is True
+assert math.isfinite(float(mb_gnorm))
+mb_loss_diff = abs(float(loss_metrics_f32["total_loss"]) - float(ref_metrics.total_loss))
+assert mb_loss_diff < 1e-5, f"DDP microbatch loss diff={mb_loss_diff}"
+mb_param_diff = max(
+    float(jnp.max(jnp.abs(a - b)))
+    for a, b in zip(jax.tree.leaves(mb_params), jax.tree.leaves(ref_params), strict=True)
+)
+assert mb_param_diff < 1e-5, f"DDP microbatch param diff={mb_param_diff}"
+assert mb_biases is not None
+mb_bias_diff = float(jnp.max(jnp.abs(mb_biases - ref_biases)))
+assert mb_bias_diff < 1e-5, f"DDP microbatch router_bias diff={mb_bias_diff}"
+
+# 2b. make_sharded_microbatch_grad_step + make_sharded_apply_updates_step (float16)
+cfg_f16 = make_cfg("float16")
+model_f16 = LumenModel(cfg_f16, rngs=nnx.Rngs(19))
+model_def_f16, params_f16_init = nnx.split(model_f16)
+tx_f16 = build_optimizer(cfg_f16, params_f16_init)
+opt_state_f16_init = tx_f16.init(params_f16_init)
+
+micro_f16 = make_sharded_microbatch_grad_step(
+    model_def=model_def_f16,
+    cfg=cfg_f16,
+    mesh=mesh_ddp,
+    param_sharding=p_sh_ddp,
+    router_bias_sharding=r_sh_ddp,
+    batch_sharding=b_sh_ddp,
+)
+apply_f16 = make_sharded_apply_updates_step(
+    cfg=cfg_f16,
+    tx=tx_f16,
+    mesh=mesh_ddp,
+    param_sharding=p_sh_ddp,
+    opt_state_sharding=o_sh_ddp,
+    router_bias_sharding=r_sh_ddp,
+)
+ls_f16 = jax.device_put(init_loss_scale("float16", initial_scale=1024.0), r_sh_ddp)
+grads_f16, loss_metrics_f16, loads_f16, has_vis_f16 = micro_f16(
+    shard_pytree(params_f16_init, p_sh_ddp),
+    shard_pytree(biases_init, r_sh_ddp),
+    ls_f16,
+    sh_tokens,
+    sh_pos,
+    sh_vis,
+    sh_tokens,
+    sh_mask,
+    doc_ids=sh_doc,
+)
+new_p_f16, _, new_b_f16, new_ls_f16, gnorm_f16, finite_f16 = apply_f16(
+    shard_pytree(params_f16_init, p_sh_ddp),
+    shard_pytree(opt_state_f16_init, o_sh_ddp),
+    shard_pytree(biases_init, r_sh_ddp),
+    grads_f16,
+    loads_f16,
+    has_vis_f16,
+    ls_f16,
+)
+assert bool(finite_f16) is True
+assert math.isfinite(float(loss_metrics_f16["total_loss"]))
+assert math.isfinite(float(gnorm_f16))
+assert float(new_ls_f16.scale) >= 1.0
+assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in jax.tree.leaves(new_p_f16))
+assert new_b_f16 is not None and bool(jnp.all(jnp.isfinite(new_b_f16)))
+
+print("DDP_SHARD_MAP_OK", float(ddp_metrics.total_loss), float(loss_metrics_f16["total_loss"]))
 """
     env = dict(os.environ)
     env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
@@ -911,8 +1113,38 @@ print("SHARDING_OK", spec)
         env=env,
         check=False,
     )
-    assert proc.returncode == 0, f"2-device MoE sharding test failed:\n{proc.stdout}\n{proc.stderr}"
-    assert "SHARDING_OK" in proc.stdout
+    assert proc.returncode == 0, f"2-device DDP shard_map test failed:\n{proc.stdout}\n{proc.stderr}"
+    assert "DDP_SHARD_MAP_OK" in proc.stdout
+
+
+def test_tpu_smoke_check_ep2_two_devices(tmp_path: Path) -> None:
+    script = _REPO_ROOT / "scripts" / "tpu_smoke_check.py"
+    out_json = tmp_path / "smoke_ep2.json"
+    env = dict(os.environ)
+    env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--backend",
+            "portable",
+            "--dtype",
+            "float16",
+            "--remat",
+            "--seq-len",
+            "128",
+            "--output-json",
+            str(out_json),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, f"2-device EP=2 smoke failed:\n{proc.stdout}\n{proc.stderr}"
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["all_passed"] is True
+    assert payload["num_devices"] == 2
 
 
 def test_tpu_v5e8_notebook_valid_json_and_python_ast() -> None:
