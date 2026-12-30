@@ -107,51 +107,136 @@ class ModalityAwareMoE(nnx.Module):
         top_k_weights = jnp.take_along_axis(scores_raw, top_k_indices, axis=-1)
         top_k_weights = top_k_weights / (jnp.sum(top_k_weights, axis=-1, keepdims=True) + 1e-8)
 
-        # Flatten token dimensions for sparse token-drop-free ragged_dot dispatch
-        x_flat = x.reshape(-1, self.d_model)
-        n = x_flat.shape[0]
-        if n == 0:
-            z_loss = jnp.asarray(0.0, dtype=jnp.float32)
-            expert_loads = jnp.zeros((self.num_routed_experts,), dtype=jnp.float32)
-            routed_out = jnp.zeros(orig_shape, dtype=orig_dtype)
+        # Token-drop-free sparse ragged_dot dispatch.
+        # For 3D (B, T, D) inputs, vmap per-sequence sort/gather/scatter over the
+        # batch axis and call ragged_dot_general with lhs_ragged_dimensions=[1] so
+        # XLA SPMD keeps the batch axis sharded across devices without replicating
+        # (B*T, D) or broadcasting expert weights across the batch dimension.
+        if x.ndim == 3:
+            b, t = orig_shape[0], orig_shape[1]
+            if b == 0 or t == 0:
+                z_loss = jnp.asarray(0.0, dtype=jnp.float32)
+                expert_loads = jnp.zeros((self.num_routed_experts,), dtype=jnp.float32)
+                routed_out = jnp.zeros(orig_shape, dtype=orig_dtype)
+            else:
+                def _prepare_one_seq(
+                    x_seq: jax.Array,
+                    idx_seq: jax.Array,
+                    w_seq: jax.Array,
+                ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+                    idx_flat = idx_seq.reshape(-1)
+                    w_flat = w_seq.reshape(-1)
+                    token_indices = jnp.repeat(jnp.arange(t, dtype=jnp.int32), self.top_k)
+
+                    order = jnp.argsort(idx_flat)
+                    sorted_experts = idx_flat[order]
+                    sorted_tokens = token_indices[order]
+                    sorted_weights = w_flat[order]
+
+                    group_sizes = jnp.bincount(
+                        sorted_experts, length=self.num_routed_experts
+                    ).astype(jnp.int32)
+                    seq_loads = group_sizes.astype(jnp.float32) / max(t * self.top_k, 1)
+                    x_sorted = x_seq[sorted_tokens]
+                    return x_sorted, group_sizes, sorted_tokens, sorted_weights, seq_loads
+
+                x_sorted, group_sizes, sorted_tokens, sorted_weights, seq_loads = jax.vmap(
+                    _prepare_one_seq, in_axes=(0, 0, 0)
+                )(x, top_k_indices, top_k_weights)
+                expert_loads = jnp.mean(seq_loads, axis=0)
+
+                w_gate = self.w_gate[...].astype(orig_dtype)
+                w_up = self.w_up[...].astype(orig_dtype)
+                w_down = self.w_down[...].astype(orig_dtype)
+
+                rdn = jax.lax.RaggedDotDimensionNumbers(
+                    dot_dimension_numbers=(((2,), (1,)), ((), ())),
+                    lhs_ragged_dimensions=[1],
+                    rhs_group_dimensions=[0],
+                )
+                gate = jax.lax.ragged_dot_general(
+                    x_sorted,
+                    w_gate,
+                    group_sizes,
+                    ragged_dot_dimension_numbers=rdn,
+                    preferred_element_type=jnp.float32,
+                )
+                up = jax.lax.ragged_dot_general(
+                    x_sorted,
+                    w_up,
+                    group_sizes,
+                    ragged_dot_dimension_numbers=rdn,
+                    preferred_element_type=jnp.float32,
+                )
+                expert_hidden = (jax.nn.silu(gate) * up).astype(orig_dtype)
+                out_sorted = jax.lax.ragged_dot_general(
+                    expert_hidden,
+                    w_down,
+                    group_sizes,
+                    ragged_dot_dimension_numbers=rdn,
+                    preferred_element_type=jnp.float32,
+                )
+
+                def _scatter_one_seq(
+                    out_seq: jax.Array,
+                    tokens_seq: jax.Array,
+                    weights_seq: jax.Array,
+                ) -> jax.Array:
+                    return (
+                        jnp.zeros((t, self.d_model), dtype=jnp.float32)
+                        .at[tokens_seq]
+                        .add(out_seq * weights_seq.astype(jnp.float32)[:, None])
+                        .astype(orig_dtype)
+                    )
+
+                routed_out = jax.vmap(_scatter_one_seq, in_axes=(0, 0, 0))(
+                    out_sorted, sorted_tokens, sorted_weights
+                )
         else:
-            idx_flat = top_k_indices.reshape(-1)
-            w_flat = top_k_weights.reshape(-1)
-            token_indices = jnp.repeat(jnp.arange(n, dtype=jnp.int32), self.top_k)
+            x_flat = x.reshape(-1, self.d_model)
+            n = x_flat.shape[0]
+            if n == 0:
+                z_loss = jnp.asarray(0.0, dtype=jnp.float32)
+                expert_loads = jnp.zeros((self.num_routed_experts,), dtype=jnp.float32)
+                routed_out = jnp.zeros(orig_shape, dtype=orig_dtype)
+            else:
+                idx_flat = top_k_indices.reshape(-1)
+                w_flat = top_k_weights.reshape(-1)
+                token_indices = jnp.repeat(jnp.arange(n, dtype=jnp.int32), self.top_k)
 
-            order = jnp.argsort(idx_flat)
-            sorted_experts = idx_flat[order]
-            sorted_tokens = token_indices[order]
-            sorted_weights = w_flat[order]
+                order = jnp.argsort(idx_flat)
+                sorted_experts = idx_flat[order]
+                sorted_tokens = token_indices[order]
+                sorted_weights = w_flat[order]
 
-            group_sizes = jnp.bincount(
-                sorted_experts, length=self.num_routed_experts
-            ).astype(jnp.int32)
-            expert_loads = group_sizes.astype(jnp.float32) / max(n * self.top_k, 1)
+                group_sizes = jnp.bincount(
+                    sorted_experts, length=self.num_routed_experts
+                ).astype(jnp.int32)
+                expert_loads = group_sizes.astype(jnp.float32) / max(n * self.top_k, 1)
 
-            w_gate = self.w_gate[...].astype(orig_dtype)
-            w_up = self.w_up[...].astype(orig_dtype)
-            w_down = self.w_down[...].astype(orig_dtype)
+                w_gate = self.w_gate[...].astype(orig_dtype)
+                w_up = self.w_up[...].astype(orig_dtype)
+                w_down = self.w_down[...].astype(orig_dtype)
 
-            x_sorted = x_flat[sorted_tokens]
-            gate = jax.lax.ragged_dot(
-                x_sorted, w_gate, group_sizes, preferred_element_type=jnp.float32
-            )
-            up = jax.lax.ragged_dot(
-                x_sorted, w_up, group_sizes, preferred_element_type=jnp.float32
-            )
-            expert_hidden = (jax.nn.silu(gate) * up).astype(orig_dtype)
-            out_sorted = jax.lax.ragged_dot(
-                expert_hidden, w_down, group_sizes, preferred_element_type=jnp.float32
-            )
+                x_sorted = x_flat[sorted_tokens]
+                gate = jax.lax.ragged_dot(
+                    x_sorted, w_gate, group_sizes, preferred_element_type=jnp.float32
+                )
+                up = jax.lax.ragged_dot(
+                    x_sorted, w_up, group_sizes, preferred_element_type=jnp.float32
+                )
+                expert_hidden = (jax.nn.silu(gate) * up).astype(orig_dtype)
+                out_sorted = jax.lax.ragged_dot(
+                    expert_hidden, w_down, group_sizes, preferred_element_type=jnp.float32
+                )
 
-            routed_out = (
-                jnp.zeros((n, self.d_model), dtype=jnp.float32)
-                .at[sorted_tokens]
-                .add(out_sorted * sorted_weights.astype(jnp.float32)[:, None])
-                .astype(orig_dtype)
-                .reshape(orig_shape)
-            )
+                routed_out = (
+                    jnp.zeros((n, self.d_model), dtype=jnp.float32)
+                    .at[sorted_tokens]
+                    .add(out_sorted * sorted_weights.astype(jnp.float32)[:, None])
+                    .astype(orig_dtype)
+                    .reshape(orig_shape)
+                )
 
         # Static XLA-safe modality-specific shared experts
         shared_text_out = (

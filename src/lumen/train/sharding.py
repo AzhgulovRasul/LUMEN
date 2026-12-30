@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -29,6 +29,7 @@ from lumen.train.step import TrainStepMetrics, _freeze_vision_leaves
 
 _MeshLike = Mesh | AbstractMesh
 _MOE_EXPERT_WEIGHT_NAMES: tuple[str, ...] = ("w_gate", "w_up", "w_down")
+ShardingMode = Literal["fsdp", "ddp"]
 
 
 @dataclass(frozen=True)
@@ -37,16 +38,27 @@ class MeshConfig:
 
     Set ``fsdp=0`` to auto-infer ``fsdp = len(devices) // ep`` (defaulting to
     ``(len(devices), 1)`` when ``ep=1``) inside :func:`create_device_mesh`.
+    Set ``sharding_mode="ddp"`` to replicate parameters across the ``"fsdp"``
+    data-parallel axis while sharding the batch axis (requires ``ep=1``).
     """
 
     fsdp: int = 1
     ep: int = 1
+    sharding_mode: ShardingMode = "fsdp"
 
     def __post_init__(self) -> None:
         if isinstance(self.fsdp, bool) or not isinstance(self.fsdp, int) or self.fsdp < 0:
             raise ValueError(f"MeshConfig.fsdp must be a non-negative int, got {self.fsdp!r}")
         if isinstance(self.ep, bool) or not isinstance(self.ep, int) or self.ep < 1:
             raise ValueError(f"MeshConfig.ep must be a positive int, got {self.ep!r}")
+        if self.sharding_mode not in ("fsdp", "ddp"):
+            raise ValueError(
+                f"MeshConfig.sharding_mode must be 'fsdp' or 'ddp', got {self.sharding_mode!r}"
+            )
+        if self.sharding_mode == "ddp" and self.ep > 1:
+            raise ValueError(
+                f"MeshConfig.sharding_mode='ddp' requires ep == 1, got ep={self.ep!r}"
+            )
 
 
 def create_device_mesh(
@@ -88,20 +100,33 @@ def _validate_mesh_axes(mesh: _MeshLike) -> tuple[int, int]:
     return int(mesh.shape["fsdp"]), int(mesh.shape["ep"])
 
 
-def get_param_sharding(params: nnx.State, mesh: _MeshLike) -> Any:
-    """Build a PyTree of :class:`NamedSharding` matching LUMEN's FSDP + EP rules.
+def get_param_sharding(
+    params: nnx.State,
+    mesh: _MeshLike,
+    *,
+    sharding_mode: ShardingMode = "fsdp",
+) -> Any:
+    """Build a PyTree of :class:`NamedSharding` matching LUMEN's FSDP + EP or DDP rules.
 
     Rules:
-    - 3D routed MoE expert weights ``(E, d_in, d_out)`` whose path contains
-      ``w_gate``, ``w_up``, or ``w_down``: shard axis ``0`` on ``"ep"`` (if
-      ``E % ep == 0``) and the largest divisible remaining axis on ``"fsdp"``.
-    - 2D weights (``ndim == 2``): shard the largest divisible axis on ``"fsdp"``
-      (or replicate if neither axis is divisible).
-    - 1D/0D/other weights (norms, 3D depthwise convs, 4D vision convs):
-      replicated ``PartitionSpec()``.
+    - When ``sharding_mode == "ddp"``: replicate every leaf ``PartitionSpec()``.
+    - When ``sharding_mode == "fsdp"``:
+      - 3D routed MoE expert weights ``(E, d_in, d_out)`` whose path contains
+        ``w_gate``, ``w_up``, or ``w_down``: shard axis ``0`` on ``"ep"`` (if
+        ``E % ep == 0``) and the largest divisible remaining axis on ``"fsdp"``.
+      - 2D weights (``ndim == 2``): shard the largest divisible axis on ``"fsdp"``
+        (or replicate if neither axis is divisible).
+      - 1D/0D/other weights (norms, 3D depthwise convs, 4D vision convs):
+        replicated ``PartitionSpec()``.
     """
+    if sharding_mode not in ("fsdp", "ddp"):
+        raise ValueError(
+            f"sharding_mode must be 'fsdp' or 'ddp', got {sharding_mode!r}"
+        )
     fsdp_size, ep_size = _validate_mesh_axes(mesh)
     replicated = NamedSharding(mesh, PartitionSpec())
+    if sharding_mode == "ddp":
+        return jax.tree.map(lambda _: replicated, params)
 
     def _shard_leaf(path: tuple[Any, ...], leaf: Any) -> NamedSharding:
         if not (hasattr(leaf, "ndim") and hasattr(leaf, "shape")):

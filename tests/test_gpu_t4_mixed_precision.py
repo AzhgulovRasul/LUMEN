@@ -5,17 +5,18 @@ from __future__ import annotations
 import ast
 import json
 import math
+import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import nnx
-from jax.sharding import NamedSharding, PartitionSpec
+from jax.sharding import AbstractMesh, NamedSharding, PartitionSpec
 
 import lumen.model.kernels as kernels_mod
 from lumen.config import (
@@ -734,6 +735,184 @@ def test_gpu_t4x2_notebook_valid_json_and_python_ast() -> None:
     lumen_import_idx = cell7_src.index("from lumen.")
     assert sys_path_idx < lumen_import_idx
     assert "(2, 4)" in cell7_src or ("batch_size = 2" in cell7_src and "batch_size = 4" in cell7_src) or "[2, 4]" in cell7_src
+    assert 'MeshConfig(fsdp=0, ep=1, sharding_mode="ddp")' in cell7_src
+    assert 'sharding_mode="ddp"' in cell7_src
+
+
+def test_ddp_sharding_mode_replicates_params_and_matches_fsdp() -> None:
+    # Validation: DDP rejects ep > 1 and invalid sharding_mode
+    ddp_cfg = MeshConfig(fsdp=0, ep=1, sharding_mode="ddp")
+    assert ddp_cfg.sharding_mode == "ddp"
+
+    with pytest.raises(ValueError, match="ddp"):
+        MeshConfig(fsdp=0, ep=2, sharding_mode="ddp")
+
+    with pytest.raises(ValueError, match="sharding_mode"):
+        MeshConfig(fsdp=0, ep=1, sharding_mode=cast(Any, "invalid"))
+
+    # On a 2-device abstract mesh, DDP replicates every param while batch stays sharded on "fsdp"
+    cfg = _tiny_cfg(compute_dtype="float32")
+    model = LumenModel(cfg, rngs=nnx.Rngs(23))
+    model_def, params = nnx.split(model)
+
+    mesh_2dev = AbstractMesh((2, 1), ("fsdp", "ep"))
+    ddp_sharding = get_param_sharding(params, mesh_2dev, sharding_mode="ddp")
+    fsdp_sharding = get_param_sharding(params, mesh_2dev, sharding_mode="fsdp")
+
+    ddp_leaves = jax.tree.leaves(ddp_sharding)
+    assert len(ddp_leaves) > 0
+    for leaf in ddp_leaves:
+        assert isinstance(leaf, NamedSharding)
+        assert leaf.spec == PartitionSpec(), f"Expected replicated PartitionSpec(), got {leaf.spec}"
+
+    fsdp_specs = [leaf.spec for leaf in jax.tree.leaves(fsdp_sharding)]
+    assert any("fsdp" in spec for spec in fsdp_specs), "Expected FSDP mode to shard >=1 param"
+
+    batch_sharding_2dev = get_batch_sharding(mesh_2dev, batch_size=2)
+    assert batch_sharding_2dev.spec == PartitionSpec("fsdp")
+
+    # Numerical parity: 1-step training with sharding_mode="ddp" matches "fsdp" (< 1e-5)
+    mesh_1dev = create_device_mesh(MeshConfig(fsdp=0, ep=1, sharding_mode="ddp"), devices=jax.devices()[:1])
+    tx = build_optimizer(cfg, params)
+    opt_state_ddp = tx.init(params)
+    opt_state_fsdp = tx.init(params)
+    biases_ddp = jnp.zeros((model.num_moe_layers, cfg.moe.num_routed_experts), dtype=jnp.float32)
+    biases_fsdp = jnp.zeros((model.num_moe_layers, cfg.moe.num_routed_experts), dtype=jnp.float32)
+
+    p_sh_ddp = get_param_sharding(params, mesh_1dev, sharding_mode="ddp")
+    p_sh_fsdp = get_param_sharding(params, mesh_1dev, sharding_mode="fsdp")
+    o_sh_ddp = get_opt_state_sharding(opt_state_ddp, p_sh_ddp, mesh_1dev)
+    o_sh_fsdp = get_opt_state_sharding(opt_state_fsdp, p_sh_fsdp, mesh_1dev)
+    r_sh = NamedSharding(mesh_1dev, PartitionSpec())
+    b_sh = get_batch_sharding(mesh_1dev, batch_size=2)
+
+    batch = _synthetic_batch(2, 16, 256, seed=55)
+    input_ids, pos_ids, is_vision, targets, loss_mask, doc_ids = batch
+
+    step_ddp = make_sharded_train_step(
+        model_def=model_def,
+        cfg=cfg,
+        tx=tx,
+        mesh=mesh_1dev,
+        param_sharding=p_sh_ddp,
+        opt_state_sharding=o_sh_ddp,
+        router_bias_sharding=r_sh,
+        batch_sharding=b_sh,
+        donate=False,
+    )
+    step_fsdp = make_sharded_train_step(
+        model_def=model_def,
+        cfg=cfg,
+        tx=tx,
+        mesh=mesh_1dev,
+        param_sharding=p_sh_fsdp,
+        opt_state_sharding=o_sh_fsdp,
+        router_bias_sharding=r_sh,
+        batch_sharding=b_sh,
+        donate=False,
+    )
+
+    new_p_ddp, _, _, m_ddp = step_ddp(
+        shard_pytree(params, p_sh_ddp),
+        shard_pytree(opt_state_ddp, o_sh_ddp),
+        shard_pytree(biases_ddp, r_sh),
+        input_ids,
+        pos_ids,
+        is_vision,
+        targets,
+        loss_mask,
+        doc_ids=doc_ids,
+    )
+    new_p_fsdp, _, _, m_fsdp = step_fsdp(
+        shard_pytree(params, p_sh_fsdp),
+        shard_pytree(opt_state_fsdp, o_sh_fsdp),
+        shard_pytree(biases_fsdp, r_sh),
+        input_ids,
+        pos_ids,
+        is_vision,
+        targets,
+        loss_mask,
+        doc_ids=doc_ids,
+    )
+
+    assert abs(float(m_ddp.total_loss) - float(m_fsdp.total_loss)) < 1e-5
+    max_param_diff = max(
+        float(jnp.max(jnp.abs(a - b)))
+        for a, b in zip(jax.tree.leaves(new_p_ddp), jax.tree.leaves(new_p_fsdp), strict=True)
+    )
+    assert max_param_diff < 1e-5, f"DDP vs FSDP param diff too large: {max_param_diff}"
+
+
+def test_moe_vmap_preserves_batch_sharding_across_two_devices() -> None:
+    code = """
+import jax
+import jax.numpy as jnp
+from flax import nnx
+from jax.sharding import NamedSharding, PartitionSpec
+from lumen.config import AttentionConfig, DeltaNetConfig, LumenConfig, MoEConfig, MTPConfig, OptimizerConfig, VisionConfig, WSDConfig
+from lumen.model.moe import ModalityAwareMoE
+from lumen.train.sharding import MeshConfig, create_device_mesh, get_batch_sharding, get_param_sharding, shard_pytree
+
+assert len(jax.devices()) == 2, f"Expected 2 CPU devices, got {len(jax.devices())}"
+cfg = LumenConfig(
+    name="moe-vmap-sharding-test",
+    arch_mode="hybrid_moe",
+    vocab_size=256,
+    d_model=64,
+    num_layers=4,
+    gqa_interval=4,
+    tie_embeddings=True,
+    max_seq_len=64,
+    vision=VisionConfig(patch_size=16, merge_size=2, max_tokens=64, in_channels=3),
+    moe=MoEConfig(
+        num_routed_experts=4,
+        num_shared_text_experts=1,
+        num_shared_vision_experts=1,
+        top_k=2,
+        d_ff_exp=32,
+        d_ff_dense=64,
+    ),
+    deltanet=DeltaNetConfig(num_heads=4, chunk_size=8, conv_kernel_size=4),
+    attention=AttentionConfig(num_heads=4, num_kv_heads=2),
+    mtp=MTPConfig(num_steps=2, loss_weight=0.3),
+    wsd=WSDConfig(warmup_steps=4, stable_steps=20, decay_steps=4, min_lr_ratio=0.1),
+    optimizer=OptimizerConfig(use_muon=True),
+)
+mesh = create_device_mesh(MeshConfig(fsdp=0, ep=1, sharding_mode="ddp"))
+moe = ModalityAwareMoE(cfg, rngs=nnx.Rngs(7))
+model_def, params = nnx.split(moe)
+param_sharding = get_param_sharding(params, mesh, sharding_mode="ddp")
+params = shard_pytree(params, param_sharding)
+
+batch_sharding = get_batch_sharding(mesh, batch_size=4)
+replicated = NamedSharding(mesh, PartitionSpec())
+
+x = jax.device_put(jax.random.normal(jax.random.key(0), (4, 16, 64), dtype=jnp.float32), batch_sharding)
+is_vis = jax.device_put(jnp.zeros((4, 16), dtype=jnp.bool_), batch_sharding)
+bias = jax.device_put(jnp.zeros((4,), dtype=jnp.float32), replicated)
+
+@jax.jit
+def run_moe(p, x_in, vis_in, b_in):
+    return nnx.merge(model_def, p)(x_in, vis_in, b_in)
+
+out = run_moe(params, x, is_vis, bias)
+spec = out.hidden.sharding.spec
+assert len(spec) >= 1 and spec[0] == "fsdp", f"Expected batch axis sharded on 'fsdp', got {out.hidden.sharding}"
+assert out.hidden.shape == (4, 16, 64)
+assert bool(jnp.all(jnp.isfinite(out.hidden)))
+print("SHARDING_OK", spec)
+"""
+    env = dict(os.environ)
+    env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, f"2-device MoE sharding test failed:\n{proc.stdout}\n{proc.stderr}"
+    assert "SHARDING_OK" in proc.stdout
 
 
 def test_tpu_v5e8_notebook_valid_json_and_python_ast() -> None:

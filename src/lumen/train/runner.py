@@ -332,7 +332,9 @@ class TrainingRunner:
                 self.loader.set_cursor(DataCursor(0, 0))
 
             start_step = step
-            param_sharding = get_param_sharding(params, mesh)
+            param_sharding = get_param_sharding(
+                params, mesh, sharding_mode=self.mesh_cfg.sharding_mode
+            )
             opt_state_sharding = get_opt_state_sharding(opt_state, param_sharding, mesh)
             router_bias_sharding = (
                 NamedSharding(mesh, PartitionSpec()) if router_biases is not None else None

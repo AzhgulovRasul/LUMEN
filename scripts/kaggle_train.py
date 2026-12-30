@@ -23,7 +23,7 @@ from lumen.train.logging import (
     WandbMetricsLogger,
 )
 from lumen.train.runner import BatchLoader, RunConfig, TrainingRunner
-from lumen.train.sharding import MeshConfig
+from lumen.train.sharding import MeshConfig, ShardingMode
 
 
 def _load_storage_config(path: Path) -> StorageConfig:
@@ -96,6 +96,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seq-len", type=int, required=True, help="Sequence length.")
     parser.add_argument("--fsdp", type=int, default=1, help="FSDP mesh axis size (0 = auto).")
     parser.add_argument("--ep", type=int, default=1, help="Expert parallelism mesh axis size.")
+    parser.add_argument(
+        "--sharding-mode",
+        choices=("fsdp", "ddp"),
+        default="fsdp",
+        help="Parameter sharding strategy across the data-parallel axis ('fsdp' or 'ddp').",
+    )
     parser.add_argument(
         "--resume",
         action=argparse.BooleanOptionalAction,
@@ -221,7 +227,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         init_from_checkpoint=args.init_from_checkpoint,
         init_from_step=args.init_from_step,
     )
-    mesh_cfg = MeshConfig(fsdp=args.fsdp, ep=args.ep)
+    mesh_cfg = MeshConfig(
+        fsdp=args.fsdp,
+        ep=args.ep,
+        sharding_mode=cast(ShardingMode, args.sharding_mode),
+    )
     ckpt_cfg = CheckpointConfig(
         local_dir=work_dir / "checkpoints",
         remote_prefix=args.remote_prefix,
